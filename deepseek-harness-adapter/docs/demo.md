@@ -49,7 +49,7 @@ node --input-type=module -e "import {loadAdapterConfig} from './adapter/dist/con
 node adapter/dist/main.js
 ```
 
-启动时 `loadHostedDshConfig()` 解析部署配置并解析凭据，随后 `startHostedHarness()` 装配协议入口。以 `GET /ping` 返回 `Healthy` 为就绪信号。
+启动时 `loadHostedDshConfig()` 解析部署配置，随后 `startHostedHarness()` 装配协议入口。以 `GET /ping` 返回 `Healthy` 为就绪信号。通过 `credential_provider_name` 换取凭证的部署，首轮需按 [Adapter 调用说明](../adapter/README.md#携带-agent-identity-凭证) 携带 WAT。
 
 ## 5. 发请求验证（用 Node，避免 PowerShell GBK 编码）
 

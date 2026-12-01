@@ -28,14 +28,14 @@
 agent_metadata / env / argv
   → loadAdapterConfig（启动时解析一次，缓存）
   → loadHostedDshConfig
-      ├─ resolveCredentials（identity 换模型/记忆/MCP key）
-      └─ applyAgentMetadataToAcpEnv
+      └─ buildRuntimeConfig
             ├─ DSH_ACP_MODEL / DSH_SYSTEM_PROMPT
             ├─ DSH_ACP_CHILD_ENV（memory/skills/凭证/agent_metadata 原样 JSON）
             └─ AGENTRUN_ACP_MCP_SERVERS（全部 gateway）
   → startHostedHarness
-        └─ AcpRuntime.runTurn → openSession（复用或新建）
-              └─ session/new({cwd, mcpServers}) → session/prompt
+        └─ DshRunner.runTurn（首轮按需使用 WAT 换模型/记忆/MCP 凭证）
+            └─ AcpRuntime.runTurn → openSession（复用或新建）
+                └─ session/new({cwd, mcpServers}) → session/prompt
                     └─ 插件：记忆 search/save、OBS 技能、MCP 调用
 ```
 

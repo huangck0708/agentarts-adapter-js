@@ -13,13 +13,7 @@ interface SdkIdentitySurface {
   };
 }
 
-/** getWorkloadAccessToken is exported from the sdk/identity subpath, not the package root. */
-interface SdkIdentityAuthSurface {
-  getWorkloadAccessToken(client: unknown): Promise<string>;
-}
-
 const SDK_SPECIFIER = '@huaweicloud/agentarts-sdk';
-const SDK_IDENTITY_SUBSPECIFIER = '@huaweicloud/agentarts-sdk/sdk/identity';
 
 /** Runtime-only module loader, opaque to bundlers so the optional SDK is never statically resolved. */
 const loadModule = new Function('specifier', 'return import(specifier)') as (
@@ -28,7 +22,7 @@ const loadModule = new Function('specifier', 'return import(specifier)') as (
 
 /** Resolves a credential-provider name to its API key. */
 export interface CredentialProvider {
-  resolveApiKey(providerName: string, signal: AbortSignal): Promise<string>;
+  resolveApiKey(providerName: string, workloadAccessToken: string, signal: AbortSignal): Promise<string>;
 }
 
 /** API keys and headers resolved from the platform credential service. */
@@ -61,15 +55,18 @@ export class SdkCredentialProvider implements CredentialProvider {
     return new SdkCredentialProvider(region);
   }
 
-  async resolveApiKey(providerName: string): Promise<string> {
+  async resolveApiKey(providerName: string, workloadAccessToken: string, signal: AbortSignal): Promise<string> {
+    signal.throwIfAborted();
     this.sdkPromise ??= this.loadSdk(SDK_SPECIFIER) as Promise<SdkIdentitySurface>;
     const sdk = await this.sdkPromise;
-    // The published package exposes IdentityClient at its root but getWorkloadAccessToken
-    // only from the identity subpath; load the subpath explicitly instead of assuming the root.
-    const auth = (await this.loadSdk(SDK_IDENTITY_SUBSPECIFIER)) as SdkIdentityAuthSurface;
+    signal.throwIfAborted();
     const client = new sdk.IdentityClient(this.region, null);
-    const workloadAccessToken = await auth.getWorkloadAccessToken(client);
-    return client.getResourceApiKey({ providerName, workloadAccessToken });
+    const apiKey = await client.getResourceApiKey({ providerName, workloadAccessToken });
+    signal.throwIfAborted();
+    if (typeof apiKey !== 'string' || apiKey.trim() === '') {
+      throw new Error('Agent Identity did not return an API key');
+    }
+    return apiKey;
   }
 }
 
@@ -86,7 +83,32 @@ export class StaticCredentialProvider implements CredentialProvider {
 }
 
 function modelProviderName(config: AdapterConfig): string | undefined {
-  return config.model.credentialProviderName;
+  return config.model.apiKey === undefined ? config.model.credentialProviderName : undefined;
+}
+
+function memoryProviderName(config: AdapterConfig): string | undefined {
+  return config.memory?.apiKey === undefined ? config.memory?.credentialProviderName : undefined;
+}
+
+function mcpProviderName(mcp: AdapterConfig['mcps'][number]): string | undefined {
+  return Object.keys(mcp.headers).length === 0 ? mcp.credentialProviderName : undefined;
+}
+
+export function needsDeploymentCredentials(config: AdapterConfig): boolean {
+  return modelProviderName(config) !== undefined || memoryProviderName(config) !== undefined ||
+    config.mcps.some(mcp => mcpProviderName(mcp) !== undefined);
+}
+
+/** Let a caller stop waiting even when the SDK operation has no AbortSignal support. */
+export async function waitForCredentialSetup<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+  });
+  try { return await Promise.race([work, cancelled]); }
+  finally { signal.removeEventListener('abort', abort); }
 }
 
 /**
@@ -96,24 +118,31 @@ function modelProviderName(config: AdapterConfig): string | undefined {
 export async function resolveCredentials(
   config: AdapterConfig,
   provider: CredentialProvider,
+  workloadAccessToken: string,
   signal: AbortSignal,
 ): Promise<ResolvedCredentials> {
+  const resolveApiKey = (providerName: string) => {
+    signal.throwIfAborted();
+    return provider.resolveApiKey(providerName, workloadAccessToken, signal);
+  };
   let modelApiKey = config.model.apiKey;
   const modelProvider = modelProviderName(config);
-  if (modelApiKey === undefined && modelProvider !== undefined) {
-    modelApiKey = await provider.resolveApiKey(modelProvider, signal);
+  if (modelProvider !== undefined) {
+    modelApiKey = await resolveApiKey(modelProvider);
   }
 
   let memoryApiKey = config.memory?.apiKey;
-  if (memoryApiKey === undefined && config.memory?.credentialProviderName !== undefined) {
-    memoryApiKey = await provider.resolveApiKey(config.memory.credentialProviderName, signal);
+  const memoryProvider = memoryProviderName(config);
+  if (memoryProvider !== undefined) {
+    memoryApiKey = await resolveApiKey(memoryProvider);
   }
 
   const mcpHeaders: Record<string, Readonly<Record<string, string>>> = {};
   for (const mcp of config.mcps) {
     const headers = { ...mcp.headers };
-    if (Object.keys(headers).length === 0 && mcp.credentialProviderName !== undefined) {
-      const apiKey = await provider.resolveApiKey(mcp.credentialProviderName, signal);
+    const mcpProvider = mcpProviderName(mcp);
+    if (mcpProvider !== undefined) {
+      const apiKey = await resolveApiKey(mcpProvider);
       headers[mcp.authParamName] = `Bearer ${apiKey}`;
     }
     mcpHeaders[mcp.serverName] = headers;

@@ -60,9 +60,11 @@ node --input-type=module -e "import {loadAdapterConfig} from './adapter/dist/con
 node adapter/dist/main.js
 ```
 
-启动时 `loadHostedDshConfig()` 解析部署配置并解析凭据，随后 `startHostedHarness()` 装配协议入口。以 `GET /ping` 返回 `Healthy` 为就绪信号。
+启动时 `loadHostedDshConfig()` 解析部署配置，随后 `startHostedHarness()` 装配协议入口。以 `GET /ping` 返回 `Healthy` 为就绪信号。需要向 Agent Identity 换凭证的部署会在首个推理轮次使用请求 WAT 完成取证并启动 ACP。
 
 ### 2.4 发请求（用 Node，避免 PowerShell GBK 编码问题）
+
+下面的示例适用于已配置凭证的部署。通过 `credential_provider_name` 换取凭证的部署，首轮调用需按 [Adapter 调用说明](../adapter/README.md#携带-agent-identity-凭证) 携带 WAT。
 
 ```cmd
 node -e "fetch('http://127.0.0.1:18092/invocations',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({sessionId:'demo-1',prompt:'我叫什么？另外，现在支持哪些 skill？',stream:false})}).then(r=>r.text()).then(t=>console.log(t))"
@@ -81,7 +83,7 @@ node -e "fetch('http://127.0.0.1:18092/invocations',{method:'POST',headers:{'con
 | `memory_config` | `DSH_ACP_CHILD_ENV` 内：`AGENTARTS_MEMORY_SPACE_ID`、`AGENTARTS_MEMORY_DATA_ENDPOINT`、`HUAWEICLOUD_SDK_MEMORY_API_KEY` |
 | `skills` + `user_bucket` | `DSH_ACP_CHILD_ENV` 内：`agent_metadata`（原样 JSON）、`AGENTRUN_DIR`、`AGENTRUN_SKILLS`、`AGENTRUN_USER_BUCKET`、`OBS_ENDPOINT` 等 |
 | `mcp_config`（数组）| `AGENTRUN_ACP_MCP_SERVERS`（**全部** gateway 转 `mcpServers`，见 §5） |
-| 模型/记忆/MCP 的 `credential_provider_name` | 启动时经 `resolveCredentials`（identity 换 key）注入 `MODEL_API_KEY`、记忆 key、MCP headers |
+| 模型/记忆/MCP 的 `credential_provider_name` | 首个推理轮次用请求 WAT 换取缺失的凭证，启动 ACP 时注入 `MODEL_API_KEY`、记忆 key 和 MCP headers |
 
 **其他环境变量**（`HUAWEICLOUD_SDK_AK/SK`、`OBS_ENDPOINT`、`AGENTRUN_DIR`、`DEEPSEEK_API_KEY` 等）：这些部署配置经白名单或 `DSH_ACP_CHILD_ENV` 注入 ACP 子进程。
 

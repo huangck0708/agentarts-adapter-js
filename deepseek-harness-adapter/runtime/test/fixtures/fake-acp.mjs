@@ -5,6 +5,11 @@
  */
 import { createInterface } from 'node:readline'
 
+const expectedKey = process.env.FAKE_ACP_EXPECT_MODEL_API_KEY
+if (expectedKey !== undefined && process.env.MODEL_API_KEY !== expectedKey) {
+    throw new Error('Fixture did not receive the expected model key at launch')
+}
+
 const lines = createInterface({ input: process.stdin })
 let sessionId = 'fake-session'
 let attempt = 0

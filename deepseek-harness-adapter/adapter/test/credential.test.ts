@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { loadAdapterConfig } from '../src/config.js';
 import {
@@ -41,7 +41,7 @@ describe('resolveCredentials', () => {
       ],
     });
     const provider = new FakeProvider();
-    const credentials = await resolveCredentials(config, provider, new AbortController().signal);
+    const credentials = await resolveCredentials(config, provider, 'request-wat', new AbortController().signal);
     expect(credentials.modelApiKey).toBe('key-for-model-provider');
     expect(credentials.mcpHeaders['gw']).toEqual({ Authorization: 'Bearer key-for-mcp-provider' });
     expect(provider.calls).toEqual(['model-provider', 'mcp-provider']);
@@ -60,7 +60,7 @@ describe('resolveCredentials', () => {
       ],
     });
     const provider = new FakeProvider();
-    const credentials = await resolveCredentials(config, provider, new AbortController().signal);
+    const credentials = await resolveCredentials(config, provider, 'request-wat', new AbortController().signal);
     expect(credentials.modelApiKey).toBe('inline-model-key');
     expect(credentials.mcpHeaders['gw']).toEqual({ Authorization: 'Bearer key-for-mcp-provider' });
     expect(provider.calls).toEqual(['mcp-provider']);
@@ -72,7 +72,7 @@ describe('resolveCredentials', () => {
       memory_config: { id: 'space-1', credential_provider_name: 'memory-provider' },
     });
     const provider = new FakeProvider();
-    const credentials = await resolveCredentials(config, provider, new AbortController().signal);
+    const credentials = await resolveCredentials(config, provider, 'request-wat', new AbortController().signal);
     expect(credentials.memoryApiKey).toBe('key-for-memory-provider');
     expect(provider.calls).toEqual(['memory-provider']);
   });
@@ -83,7 +83,7 @@ describe('resolveCredentials', () => {
       memory_config: { id: 'space-1', api_key: 'inline-memory' },
     });
     const provider = new FakeProvider();
-    const credentials = await resolveCredentials(config, provider, new AbortController().signal);
+    const credentials = await resolveCredentials(config, provider, 'request-wat', new AbortController().signal);
     expect(credentials.modelApiKey).toBe('inline');
     expect(credentials.memoryApiKey).toBe('inline-memory');
     expect(credentials.mcpHeaders).toEqual({});
@@ -100,13 +100,14 @@ describe('providers', () => {
   });
 
   it('SdkCredentialProvider loads the SDK lazily only when resolving a key', async () => {
-    let loaded = false;
-    const loadSdk = async () => {
-      loaded = true;
-      throw new Error('unexpected load');
-    };
+    const getResourceApiKey = vi.fn().mockResolvedValue('model-key');
+    const loadSdk = vi.fn(async () => ({ IdentityClient: class { getResourceApiKey = getResourceApiKey; } }));
     const provider = new SdkCredentialProvider('cn-southwest-2', loadSdk);
-    expect(loaded).toBe(false);
+    expect(loadSdk).not.toHaveBeenCalled();
+    await expect(provider.resolveApiKey('model-provider', 'request-wat', new AbortController().signal))
+      .resolves.toBe('model-key');
+    expect(loadSdk.mock.calls).toEqual([['@huaweicloud/agentarts-sdk']]);
+    expect(getResourceApiKey).toHaveBeenCalledWith({ providerName: 'model-provider', workloadAccessToken: 'request-wat' });
   });
 
   it('resolveRegion follows env chain with cn-southwest-2 default', () => {

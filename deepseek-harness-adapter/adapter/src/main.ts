@@ -11,7 +11,7 @@ import { startHostedHarness } from './app.js'
 export { createHarnessApp, startHostedHarness } from './app.js'
 export type { HarnessRunner, HarnessTurn, HarnessRequest, HarnessEvent, HarnessResult } from './runner.js'
 import { DshRunner } from './dsh.js'
-import { loadConfig, loadDotEnv, type RuntimeConfig, handleAction } from '@agentarts/harness-dsh-runtime'
+import { loadConfig, loadDotEnv, type RuntimeConfig } from '@agentarts/harness-dsh-runtime'
 import { loadHostedDshConfig } from './acp-config.js'
 
 
@@ -43,7 +43,7 @@ export async function startAdapter() {
     if (runtimeType === 'DSH') {
         const config = await loadHostedDshConfig()
         const dsh = new DshRunner(config)
-        startHostedHarness(dsh, config, (action, body, context) => handleAction(dsh.runtime, action, body, context))
+        startHostedHarness(dsh, config, (action, body, context) => dsh.manage(action, body, context))
     } else {
         if (runtimeType !== 'DSH_HEADLESS') {
             throw new Error('Unsupported harness type: ' + runtimeType)
