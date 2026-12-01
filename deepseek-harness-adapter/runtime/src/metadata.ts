@@ -42,7 +42,8 @@ export function childEnvironment(env: NodeJS.ProcessEnv): Record<string, string>
         'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'APPDATA', 'LOCALAPPDATA', 'LANG', 'LC_ALL', 'TZ',
         'DSH_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'DSH_TELEMETRY_DISABLED',
         'AGENTRUN_DIR',
-        'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR'])
+        'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+        'NODE_TLS_REJECT_UNAUTHORIZED'])
     const filtered = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] =>
         typeof entry[1] === 'string' && names.has(entry[0].toUpperCase())))
     // Observation keys go to the child with the plugin's canonical lower-case names.

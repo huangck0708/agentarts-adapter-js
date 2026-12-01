@@ -427,6 +427,7 @@ export function buildChildEnv(
     'AGENTRUN_SKILLS_OBS_ENDPOINT',
     'OBS_ENDPOINT',
     'HUAWEICLOUD_SDK_AGENTIDENTITY_ENDPOINT',
+    'NODE_TLS_REJECT_UNAUTHORIZED',
   ]) {
     const value = parentEnv[key];
     if (value !== undefined) env[key] = value;
