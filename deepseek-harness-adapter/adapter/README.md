@@ -18,6 +18,8 @@ AGENT_SERVER_PORT=18092 node adapter/dist/main.js
 - 排队期限由 `DSH_ACP_QUEUE_TIMEOUT_MS` 设置，默认 60 秒。执行期限由 `DSH_ACP_PROMPT_TIMEOUT_MS` 设置，默认 10 分钟。取消通知发出 5 秒后仍无回复时，runtime 尝试关闭对应 ACP 会话。关闭 RPC 使用 `DSH_ACP_REQUEST_TIMEOUT_MS`。无法确认关闭时隔离该会话，直到显式关闭成功或 ACP 进程更换。
 - 每轮待拉取的事件缓冲最多 1024 条、4 MiB。等待中的消费者可直接接收大事件。无法缓冲的单个大事件会被省略，SSE 在缓冲有空间时报告 `event_dropped`。持续积压达到上限时取消该轮并返回 `output_limit`。仅需 JSON 结果时跳过事件缓存。
 
+AgentRun 对接 `POST /invocations` 时，参见 [DSH Adapter Invocation 对接指南](../docs/DSH-Adapter-Invocation-对接指南.md)，其中包含 JSON 和 SSE 示例，以及 `action`、会话中断和关闭的说明。
+
 ### 携带 Agent Identity 凭证
 
 部署配置通过 `credential_provider_name` 引用模型、记忆或 MCP 凭证时，首个推理轮次通过 `POST /invocations` 请求头或 `/ws` 握手头提供 `X-HW-AgentGateway-Workload-Access-Token`。Adapter 使用该 WAT 向 Agent Identity 换取凭证，再启动 ACP 子进程。同一实例复用已解析的部署凭证。取证默认超时为 10 秒，可通过 `AGENTRUN_DSH_TIMEOUT_MS` 调整。
