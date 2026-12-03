@@ -50,6 +50,25 @@ it('hosts a non-DSH runner and shuts it down once with an idle websocket', async
     }
 })
 
+it('passes the disabled token stream setting to hosted ACP with the stream bundle enabled', async () => {
+    const fakeAcp = fileURLToPath(new URL('../../runtime/test/fixtures/fake-acp.mjs', import.meta.url))
+    const config = await loadHostedDshConfig({
+        DSH_ACP_COMMAND: process.execPath,
+        DSH_ACP_ARGS: `"${fakeAcp}"`,
+        DSH_ACP_CHILD_ENV: '{"DSH_ACP_TOKEN_STREAM":"1","FAKE_ACP_EXPECT_TOKEN_STREAM":"0"}',
+        DSH_ACP_TOKEN_STREAM: '0',
+        DSH_CLOUD_PERF: 'stream',
+        agent_metadata: '{"model_config":{"name":"fixture-model","api_key":"fixture-model-key"}}',
+    })
+    const runner = new DshRunner(config)
+    try {
+        await runner.start()
+        expect(runner.runtime.ready).toBe(true)
+    } finally {
+        await runner.dispose()
+    }
+})
+
 it.each(['HTTP', 'WebSocket'])('bootstraps deployment credentials from the first %s turn', async transport => {
     const dir = await mkdtemp(join(tmpdir(), 'hosted-dsh-'))
     vi.stubEnv('AGENTARTS_EVENT_STORAGE_DIR', dir)

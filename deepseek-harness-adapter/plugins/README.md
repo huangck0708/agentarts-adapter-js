@@ -11,7 +11,13 @@
 | `dsh-agentarts-memory/` | `@agentarts/dsh-agentarts-memory` | AgentArts 记忆：召回、工具、自动采集 |
 | `dsh-skill-obs/` | `@agentarts/dsh-skill-obs` | OBS 技能下载到 `<AGENTRUN_DIR>/skills` |
 | `agentarts-instrumentation-dsh/` | `agentarts-instrumentation-dsh` | AgentArts 可观测（APM/AOM）；vendor 自上游 release，env 优先配置 |
+| [dsh-agentarts-assistant-stream/](dsh-agentarts-assistant-stream/README.md) | `@agentarts/dsh-agentarts-assistant-stream` | ACP 与 Headless 的实时助手预览 |
+| [dsh-agentarts-task-optimizer/](dsh-agentarts-task-optimizer/README.md) | `@agentarts/dsh-agentarts-task-optimizer` | 按模型能力筛选工具，可选批处理提示 |
+| [dsh-agentarts-session-checkpoint-policy/](dsh-agentarts-session-checkpoint-policy/README.md) | `@agentarts/dsh-agentarts-session-checkpoint-policy` | 按会话事件和工具类型安排检查点 |
+| [dsh-agentarts-session-persistence-jsonl/](dsh-agentarts-session-persistence-jsonl/README.md) | `@agentarts/dsh-agentarts-session-persistence-jsonl` | 优化 JSONL/Zstd 会话写入 |
 
 挂载：`adapter/src/patch.ts` 的 `HOST_PLUGINS` 把每个插件的运行文件复制到 profile 的
 `vendor/` 与 `node_modules/`，并登记进 `profile/package.json` 的 `dsh.profile.bundles`，
 因此 DSH 加载 profile 时无需从 npm 安装插件。
+
+`DSH_CLOUD_PERF` 可按需装配四个性能 bundle。它们按 DSH `0.2.2-rc.3` 构建，保留上游 MIT 许可证。[适配器启用说明](../README.md#dsh-性能-bundle) · [上游提交 a54a40f](https://github.com/duhenglucky/deepseek-harness/commit/a54a40f2c6dd08419539bfa2f5aca1e34aab43a7)

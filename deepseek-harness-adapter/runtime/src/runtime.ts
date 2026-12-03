@@ -67,6 +67,7 @@ interface TextState {
     token: boolean
     text: string
     committed: string
+    preview?: { id: string; start: number }
 }
 
 interface PromptRunHooks {
@@ -673,6 +674,18 @@ class PromptRun implements PromptRunHooks {
         const kind = update.sessionUpdate
         const tokenMeta = update._meta as Record<string, unknown> | undefined
         const isToken = tokenMeta?.['dsh-acp/token'] === true
+        const attemptId = typeof tokenMeta?.attemptId === 'string' ? tokenMeta.attemptId : undefined
+
+        if (isToken && attemptId && tokenMeta?.['dsh-acp/attempt-reset']) {
+            for (const [channel, state] of this.text) {
+                if (state.preview?.id !== attemptId) continue
+                state.text = state.text.slice(0, state.preview.start)
+                delete state.preview
+                this.emit({ type: 'text_correction', channel, text: state.text,
+                    messageId: state.messageId, reason: 'model attempt reset' })
+            }
+            return
+        }
 
         if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
             const channel: TextChannel =
@@ -700,12 +713,15 @@ class PromptRun implements PromptRunHooks {
             }
             if (isToken) {
                 state.token = true
+                if (attemptId && state.preview?.id !== attemptId) {
+                    state.preview = { id: attemptId, start: state.text.length }
+                }
                 state.text += text
                 this.emit({
                     type: 'text_delta',
                     channel,
                     delta: text,
-                    ...(typeof tokenMeta?.attemptId === 'string' ? { attemptId: tokenMeta.attemptId } : {}),
+                    ...(attemptId ? { attemptId } : {}),
                     ...(typeof tokenMeta?.revision === 'number' ? { revision: tokenMeta.revision } : {}),
                     messageId: state.messageId,
                     token: true,

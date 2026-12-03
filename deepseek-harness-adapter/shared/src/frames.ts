@@ -11,6 +11,7 @@ export interface StatusFrame {
 export interface DeltaFrame {
     type: 'delta'; kind: string; text: string; attemptId: string; revision: number
 }
+export interface AttemptResetFrame { type: 'attempt_reset'; attemptId: string; revision: number; reason: string }
 export interface ToolCallFrame { type: 'tool_call'; callId: string; tool: string; input: unknown }
 export interface ToolResultFrame {
     type: 'tool_result'; callId: string; status: string; result: unknown
@@ -24,7 +25,7 @@ export interface FinalFrame {
 export interface ErrorFrame { type: 'error'; message: string }
 
 export type Frame =
-    | SessionFrame | StatusFrame | DeltaFrame | ToolCallFrame
+    | SessionFrame | StatusFrame | DeltaFrame | AttemptResetFrame | ToolCallFrame
     | ToolResultFrame | QuestionFrame | FinalFrame | ErrorFrame
 
 export type ParseResult =
@@ -32,7 +33,7 @@ export type ParseResult =
     | { ok: false; reason: 'empty' | 'invalid'; line: string }
 
 const FRAME_TYPES = new Set([
-    'session', 'status', 'delta', 'tool_call', 'tool_result', 'question', 'final', 'error',
+    'session', 'status', 'delta', 'attempt_reset', 'tool_call', 'tool_result', 'question', 'final', 'error',
 ])
 
 /** 终态帧严格校验：裸 final / 缺字段一律 invalid，防止"成功但无结果" */

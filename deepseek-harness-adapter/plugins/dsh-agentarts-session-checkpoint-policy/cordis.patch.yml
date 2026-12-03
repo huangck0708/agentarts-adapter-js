@@ -1,0 +1,8 @@
+- id: session-checkpoint-policy
+  disabled: true
+- insert:
+    - id: dsh-agentarts-session-checkpoint-policy
+      name: '@agentarts/dsh-agentarts-session-checkpoint-policy'
+      config:
+        skipCleanFlush: true
+        readOnlyToolCheckpoint: step-boundary

@@ -1,3 +1,5 @@
+import type { FinalFrame, ParseResult } from './frames.js'
+
 /** 一轮任务的请求四元组（平台 /invocations 入参）。 */
 export interface RoundRequest {
     sessionId: string
@@ -14,5 +16,8 @@ export interface LaunchSpec {
     command: string
     args: string[]
     env: Record<string, string>
+    cwd?: string
     encodeStdin(task: string): string
+    decodeStdout?(line: string): ParseResult
+    confirmFinal?(frame: FinalFrame): FinalFrame
 }

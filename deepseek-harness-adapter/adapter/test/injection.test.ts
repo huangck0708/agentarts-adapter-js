@@ -160,6 +160,26 @@ describe('child env injection', () => {
 });
 
 describe('profile rendering', () => {
+  it.each(['acp', 'headless'])('installs selected performance bundles for %s', (profile) => {
+    const { config } = fixture();
+    const rendered = materializeProfile({ ...config, dsh: { ...config.dsh,
+      profile, performance: ['stream', 'checkpoint', 'persistence'] } });
+    const manifest = JSON.parse(readFileSync(join(rendered.profileDir, 'package.json'), 'utf8'));
+    expect(manifest.dsh.profile.bundles.slice(-3)).toEqual([
+      '@agentarts/dsh-agentarts-assistant-stream', '@agentarts/dsh-agentarts-session-checkpoint-policy',
+      '@agentarts/dsh-agentarts-session-persistence-jsonl',
+    ]);
+    expect(manifest.dsh.profile.bundles[1]).toBe(profile === 'acp' ? '@deepseek-ai/dsh-acp-app' : '@deepseek-ai/dsh-headless');
+    expect(manifest.dependencies['@agentarts/dsh-agentarts-task-optimizer']).toBeUndefined();
+    expect(rendered.renderedPatch).toContain(`transport: ${profile}`);
+    expect(rendered.renderedPatch).toContain("(process.env.AGENTRUN_DIR || '/home/agentarts') + '/sessions'");
+    expect(rendered.expected).toContainEqual({ id: 'session-persistence-jsonl', disabled: true });
+    expect(existsSync(join(rendered.profileDir, 'vendor', 'dsh-agentarts-assistant-stream', 'dist', 'index.js'))).toBe(true);
+    expect(existsSync(join(rendered.profileDir, 'vendor', 'dsh-agentarts-assistant-stream', 'README.md'))).toBe(true);
+    expect(existsSync(join(rendered.profileDir, 'vendor', 'dsh-agentarts-assistant-stream', 'icon.svg'))).toBe(true);
+    vi.mocked(spawnSync).mockClear();
+  });
+
   it('materializes the ACP profile and all vendored plugins without writing secrets', () => {
     const { config } = fixture();
     const rendered = materializeProfile(config);

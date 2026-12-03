@@ -1,4 +1,4 @@
-import type { LaunchSpec, RoundRequest } from '@agentarts/harness-dsh-shared'
+import type { CloudPerformanceFeature, LaunchSpec, RoundRequest } from '@agentarts/harness-dsh-shared'
 
 /** 与 SDK model.ts 的 SESSION_HEADER 同值；SDK runtime 子路径未导出该常量，故本地定义 */
 export const SESSION_HEADER = 'x-hw-agentarts-session-id'
@@ -39,6 +39,7 @@ export interface ModelSettings {
   readonly baseUrl?: string;
   /** Wire protocol resolved from MODEL_PROVIDER. */
   readonly protocol: ModelProtocol;
+  readonly inputModalities?: readonly ('text' | 'image')[];
   /** Inline API key (demo only); production resolves it from credentialProviderName. */
   readonly apiKey?: string;
   /** Credential provider name used by the platform to resolve the real API key. */
@@ -66,6 +67,7 @@ export interface DshSettings {
   readonly cwd: string;
   readonly dshHome: string;
   readonly profile: string;
+  readonly performance: readonly CloudPerformanceFeature[];
   readonly timeoutMs: number;
 }
 

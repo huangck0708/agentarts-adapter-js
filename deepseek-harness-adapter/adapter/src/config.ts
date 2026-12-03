@@ -12,6 +12,7 @@ import {
   MODEL_API_KEY_ENV,
   MODEL_ENV,
   MODEL_PROVIDER_ENV,
+  readCloudPerformance,
   readInstrumentationChildEnv,
   SENSITIVE_ENV_PATTERN,
 } from '@agentarts/harness-dsh-shared';
@@ -291,6 +292,15 @@ export function loadAdapterConfig(options: LoadConfigOptions = {}): AdapterConfi
   const modelName =
     optionalString(modelConfig, 'name', 'agent_metadata.model_config') ?? DEFAULT_MODEL;
   const rawBaseUrl = optionalString(modelConfig, 'base_url', 'agent_metadata.model_config');
+  const performance = readCloudPerformance(env);
+  const rawInputModalities = modelConfig['input_modalities'];
+  const inputModalities = Array.isArray(rawInputModalities)
+    ? rawInputModalities.filter((item): item is 'text' | 'image' => item === 'text' || item === 'image')
+    : [];
+  if (rawInputModalities !== undefined && (!Array.isArray(rawInputModalities) || inputModalities.length === 0 ||
+    inputModalities.length !== rawInputModalities.length)) {
+    throw new Error('agent_metadata.model_config.input_modalities: expected a nonempty array of text or image');
+  }
   const protocol = resolveModelProtocol(env[MODEL_PROVIDER_ENV]);
   const baseUrl = rawBaseUrl === undefined ? undefined : resolveModelBaseUrl(rawBaseUrl, protocol);
   const apiKey = optionalString(modelConfig, 'api_key', 'agent_metadata.model_config');
@@ -319,6 +329,7 @@ export function loadAdapterConfig(options: LoadConfigOptions = {}): AdapterConfi
       provider: 'agentarts-model',
       name: modelName,
       protocol,
+      ...(inputModalities.length ? { inputModalities: [...new Set(inputModalities)] } : {}),
       ...(baseUrl ? { baseUrl } : {}),
       ...(apiKey ? { apiKey } : {}),
       ...(credentialProviderName ? { credentialProviderName } : {}),
@@ -336,7 +347,8 @@ export function loadAdapterConfig(options: LoadConfigOptions = {}): AdapterConfi
       ).map((path) => absoluteFrom(cwd, path)),
       cwd: dshCwd,
       dshHome,
-      profile: 'acp',
+      profile: env.AGENT_RUNTIME_TYPE === 'DSH_HEADLESS' && performance.length > 0 ? 'headless' : 'acp',
+      performance,
       timeoutMs,
     },
   };

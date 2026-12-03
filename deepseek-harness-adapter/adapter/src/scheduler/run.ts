@@ -53,7 +53,7 @@ export function runRound(
     let settled = false
 
     const child = spawn(spec.command, spec.args, {
-        env: spec.env, stdio: ['pipe', 'pipe', 'pipe'],
+        env: spec.env, cwd: spec.cwd, stdio: ['pipe', 'pipe', 'pipe'],
     })
     // 字节水位背压：慢消费者使队列超高水位 → 暂停子进程 stdout，
     // 管道写满后 driver 自然阻塞；消费回落到低水位 → 恢复
@@ -91,7 +91,7 @@ export function runRound(
 
         const lines = createInterface({ input: child.stdout })
         lines.on('line', (line) => {
-            const r = parseFrame(line)
+            const r = (spec.decodeStdout ?? parseFrame)(line)
             if (r.ok) {
                 // 终态帧暂存校验，不进帧流；退出后由 outcome 统一给出唯一终态
                 if (r.frame.type === 'final') { final ??= r.frame; return }
@@ -117,6 +117,13 @@ export function runRound(
             // 终态综合判定：exit 0 + 合法 final + 无失败原因 + 无 driver error 帧。
             // final 后 exit 1（flush 失败）→ 失败，客户端绝不会收到 final。
             // SIGTERM 清理路径可能以 0 退出，但 failReason 已置 → 仍判失败。
+            if (code === 0 && final !== null && failReason === null && errorFrame === null && spec.confirmFinal) {
+                try {
+                    final = spec.confirmFinal(final)
+                } catch (error) {
+                    failReason = error instanceof Error ? error.message : String(error)
+                }
+            }
             const ok = code === 0 && final !== null && failReason === null && errorFrame === null
             const error = ok ? null
                 : failReason

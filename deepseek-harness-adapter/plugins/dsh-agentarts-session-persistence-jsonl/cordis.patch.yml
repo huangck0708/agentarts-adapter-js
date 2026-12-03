@@ -1,0 +1,8 @@
+- id: session-persistence-jsonl
+  disabled: true
+- insert:
+    - id: dsh-agentarts-session-persistence-jsonl
+      name: '@agentarts/dsh-agentarts-session-persistence-jsonl'
+      config:
+        root: !!js dshHomePath('sessions')
+        compression: zstd

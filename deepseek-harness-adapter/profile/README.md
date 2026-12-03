@@ -1,7 +1,7 @@
-# agentrun profile 资产
+# DSH profile 资产
 
-- `package.json`：按顺序声明 `@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-headless`、`@agentarts/dsh-agentarts-memory`。
-- `cordis.patch.yml.tmpl`：Adapter 启动时按配置渲染；当前保留官方 runner 和本地存储。
-- `cordis.yml`：空根入口列表，DSH 在 boot/dump 时会重写，不能手改。
+- `package.json` 声明默认的 ACP bundle 和可选性能包的本地依赖。
+- `cordis.patch.yml.tmpl` 由 Adapter 按模型、技能和启用的性能选项渲染。
+- `cordis.yml` 是空根入口列表，由 DSH 维护。
 
-渲染目标为 `$DSH_HOME/profiles/agentrun/`。MCP 与记忆密钥不写进 patch，而是由 `!!js` 在子进程装配时读取白名单 env。Adapter 同时把 `plugins/dsh-agentarts-memory/` 的运行文件复制到 `vendor/dsh-agentarts-memory/` 和 `node_modules/@agentarts/dsh-agentarts-memory/`，因此 DSH 不需要从 npm 安装记忆插件。
+默认准备 `$DSH_HOME/profiles/acp/`。`AGENT_RUNTIME_TYPE=DSH_HEADLESS` 与 `DSH_CLOUD_PERF` 一起使用时，准备 `$DSH_HOME/profiles/headless/`。Adapter 将所选插件的运行文件复制到对应 profile，模型和记忆密钥通过白名单环境传入子进程。

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="AgentArts JSONL session persistence">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#EFF6FF"/>
+  <g fill="none" stroke="#1D4ED8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <ellipse cx="32" cy="19" rx="16" ry="6"/>
+    <path d="M16 19v24c0 3.3 7.2 6 16 6s16-2.7 16-6V19M16 31c0 3.3 7.2 6 16 6s16-2.7 16-6"/>
+  </g>
+</svg>

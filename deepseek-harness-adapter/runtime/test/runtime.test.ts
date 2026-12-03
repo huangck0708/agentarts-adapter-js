@@ -32,6 +32,24 @@ afterEach(() => {
 })
 
 describe('ACP runtime', () => {
+    it('withdraws a failed preview before publishing the retried answer', async () => {
+        const runtime = new AcpRuntime(config())
+        try {
+            const handle = await runtime.runTurn({ sessionId: 'retry', prompt: 'retry-preview' })
+            const events: RuntimeEvent[] = []
+            for await (const event of handle.events) events.push(event)
+            expect(await handle.result).toMatchObject({ ok: true, output: 'Hello' })
+            expect(events.filter(event => event.type === 'text_delta' || event.type === 'text_correction')).toMatchObject([
+                { type: 'text_delta', delta: 'Discard me', attemptId: 'failed' },
+                { type: 'text_correction', text: '', reason: 'model attempt reset' },
+                { type: 'text_delta', delta: 'Hel', attemptId: 'a1' },
+                { type: 'text_delta', delta: 'lo', attemptId: 'a1' },
+            ])
+        } finally {
+            await runtime.dispose()
+        }
+    })
+
     it('streams token events and uses the committed text as final output', async () => {
         const runtime = new AcpRuntime(config())
         const handle = await runtime.runTurn({ sessionId: 's1', prompt: 'hi' })

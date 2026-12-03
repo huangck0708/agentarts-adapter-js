@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-agentarts-task-optimizer
+      name: '@agentarts/dsh-agentarts-task-optimizer'
+      config:
+        hideUnsupportedMediaTools: true
+        enableBatchingGuidance: false

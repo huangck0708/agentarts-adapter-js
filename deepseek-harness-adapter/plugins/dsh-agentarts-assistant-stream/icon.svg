@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="AgentArts assistant stream">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#EFF6FF"/>
+  <path d="M22 16h20a7 7 0 0 1 7 7v12a7 7 0 0 1-7 7H30l-9 7v-7a7 7 0 0 1-6-7V23a7 7 0 0 1 7-7Z" fill="none" stroke="#1D4ED8" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M21 29h5l3-6 4 12 3-6h7" fill="none" stroke="#1D4ED8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

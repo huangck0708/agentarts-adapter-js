@@ -1,9 +1,30 @@
-import { describe, expect, it } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
 import { buildLaunchSpec } from '../src/launch-spec.js'
 import { ENV_SESSION_ID, ENV_EVENT_ID, ENV_ATTEMPT, ENV_RECALL_RESULT } from
     '@agentarts/harness-dsh-shared'
 
 describe('buildLaunchSpec', () => {
+    it('uses the official Headless profile and resumes a successful native session', () => {
+        const home = mkdtempSync(join(tmpdir(), 'headless-launch-'))
+        vi.stubEnv('DSH_HOME', home)
+        vi.stubEnv('AGENT_RUNTIME_TYPE', 'DSH_HEADLESS')
+        vi.stubEnv('DSH_CLOUD_PERF', 'stream')
+        try {
+            const request = { sessionId: 'external', prompt: 'p', eventId: 'e', attempt: 1 }
+            const first = buildLaunchSpec(request, '')
+            expect(first.args).toEqual(['--profile', 'headless', '--json', '-'])
+            expect(first.confirmFinal?.({ type: 'final', sessionId: 'native', text: 'answer', reason: { kind: 'done' } })).toMatchObject({ sessionId: 'external' })
+            const second = buildLaunchSpec(request, '')
+            expect(second.args).toEqual(['--profile', 'headless', '--json', '--session-id', 'native', '-'])
+        } finally {
+            vi.unstubAllEnvs()
+            rmSync(home, { force: true, recursive: true })
+        }
+    })
+
     it('命令与参数符合 spawn 契约', () => {
         const spec = buildLaunchSpec(
             { sessionId: 's', prompt: 'p', eventId: 'e', attempt: 1 }, '')

@@ -8,6 +8,8 @@ packages:
 
 allowBuilds:
     esbuild: true
+    # Koffi loads its native binary from the platform's optional dependency.
+    koffi: false
     protobufjs: false
 
 minimumReleaseAgeExclude:

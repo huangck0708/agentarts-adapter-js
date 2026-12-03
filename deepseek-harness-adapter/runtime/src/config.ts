@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import { readCloudPerformance } from '@agentarts/harness-dsh-shared'
 import { normalizeMcpServers } from './gateway.js'
 import { readMetadata, childEnvironment } from './metadata.js'
 import type {
@@ -103,20 +104,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig 
         stringEnv(env, 'DSH_ACP_COMMAND') ??
         (process.platform === 'win32' ? 'dsh.cmd' : 'dsh')
     const argsText = stringEnv(env, 'DSH_ACP_ARGS')
+    const performance = readCloudPerformance(env)
     const supervisedArgs =
         argsText === undefined
             ? [
                   '--profile',
                   'acp',
-                  ...(bool(stringEnv(env, 'DSH_ACP_TOKEN_STREAM'), true)
+                  ...(bool(stringEnv(env, 'DSH_ACP_TOKEN_STREAM'), true) && !performance.includes('stream')
                       ? ['--patch', TOKEN_PATCH]
                       : []),
                   '--patch',
                   SYSTEM_PROMPT_PATCH,
                   '--patch',
                   SKILLS_PATCH,
-                  '--patch',
-                  SESSIONS_PATCH,
+                  ...(performance.includes('persistence') ? [] : ['--patch', SESSIONS_PATCH]),
               ]
             : splitArgs(argsText)
 

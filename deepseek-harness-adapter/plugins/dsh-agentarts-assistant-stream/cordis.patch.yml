@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-agentarts-assistant-stream
+      name: '@agentarts/dsh-agentarts-assistant-stream'
+      disabled: true
