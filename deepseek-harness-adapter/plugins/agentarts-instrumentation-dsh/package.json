@@ -1,6 +1,6 @@
 {
   "name": "agentarts-instrumentation-dsh",
-  "version": "1.0.0-rc.5",
+  "version": "1.0.0",
   "description": "DSH AgentArts Observation Plugin - 采集 DeepSeek Harness 运行时的trace和metric数据并上报华为云 AgentArts（APM/AOM）",
   "main": "dist/plugin.mjs",
   "type": "module",
@@ -19,7 +19,8 @@
     "configure",
     "docs",
     "SECURITY-NOTES.md",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsc && node build.mjs",
@@ -71,5 +72,9 @@
     "@types/node": "^20.0.0",
     "esbuild": "0.28.2",
     "typescript": "5.9.3"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   }
 }

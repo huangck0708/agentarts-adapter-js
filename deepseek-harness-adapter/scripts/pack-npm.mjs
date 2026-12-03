@@ -65,7 +65,6 @@ try {
             // Plugin manifests use locale/*.json for translations and an exact path for other assets.
             copy(`${plugin}/${asset === 'locale/*.json' ? 'locale' : asset}`)
         }
-        if (plugin.endsWith('/agentarts-instrumentation-dsh')) copy(`${plugin}/VENDORED.md`)
     }
     copy('../README.md', 'README.md')
     copy('../LICENSE', 'LICENSE')

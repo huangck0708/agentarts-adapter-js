@@ -116,88 +116,46 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 ## 安装与配置
 
-接入分三步：**安装插件 → 配置接入信息 → 重启 DSH**。面向最终用户的完整流程
-（参数获取、desktop/web 差异、验证与排障）见 [docs/接入指导.md](docs/接入指导.md)。
+### 从 npm 安装（推荐）
 
-### 步骤一：安装插件
+也可在 DSH 插件市场安装：**Plugins → Discover → Add index source**，填入
+`https://huaweicloud.github.io/agentarts-instrumentation-js/market/index.json`。
 
-插件发布在插件市场与 npm 仓库，包名 `agentarts-instrumentation-dsh`。
+```bash
+# web 形态
+dsh plugin --profile web add agentarts-instrumentation-dsh
 
-**desktop 形态**：在 DSH 客户端 **Plugins** → **Discover**（插件市场）安装，或在 **Add plugin** 中按包名安装。
+# 预发布通道（如需 rc 版本）
+dsh plugin --profile web add agentarts-instrumentation-dsh@rc
+```
 
-> desktop profile 由桌面客户端独占管理，命令行 `dsh plugin --profile desktop add` 会被拒绝。
-
-**web 形态**：
-
-```sh
+```powershell
+# Windows 同理
 dsh plugin --profile web add agentarts-instrumentation-dsh
 ```
 
-bundle 行由 [cordis.patch.yml](cordis.patch.yml) 提供；安装后重启 DSH 以加载新模块代。
+desktop profile 由客户端独占管理，请在 **Plugins → Add plugin** 中安装。
 
-### 步骤二：配置接入信息
+### 从发布产物 / Git 仓库安装
 
-`configure/` 目录下的脚本**随插件一起安装**，只写配置、不安装插件、不改动 profile，
-直接使用包内脚本即可：
+见 [接入指导](docs/接入指导.md) 的「步骤一：安装插件」。
 
-**Linux / macOS**
+### 配置
+
+安装后运行包内配置脚本写入接入信息：
 
 ```bash
-SCRIPT=~/.dsh/profiles/<profile>/node_modules/agentarts-instrumentation-dsh/configure/dsh-agentarts-plugin.sh
-bash "$SCRIPT" --agent-id <id> --domain-id <id> --project-id <id> \
-  --endpoint https://apm-access.<region>.myhuaweicloud.com \
-  --agent-name "<agent-name>" --capture-message-content true
+bash <插件目录>/configure/dsh-agentarts-plugin.sh \
+  --agent-id <agent-id> --domain-id <domain-id> --project-id <project-id> \
+  --endpoint https://apm-access.<region>.myhuaweicloud.com --token <apm-token> \
+  --agent-name "<agent-name>"
 ```
-
-**Windows（PowerShell）**
 
 ```powershell
-$script = "$env:USERPROFILE\.dsh\profiles\<profile>\node_modules\agentarts-instrumentation-dsh\configure\dsh-agentarts-plugin.ps1"
-powershell -NoProfile -ExecutionPolicy Bypass -File $script `
-  -AgentId <id> -DomainId <id> -ProjectId <id> `
-  -Endpoint https://apm-access.<region>.myhuaweicloud.com `
-  -AgentName "<agent-name>" -CaptureMessageContent true
+powershell -NoProfile -ExecutionPolicy Bypass -File <插件目录>\configure\dsh-agentarts-plugin.ps1 `
+  -AgentId <agent-id> -DomainId <domain-id> -ProjectId <project-id> `
+  -Endpoint https://apm-access.<region>.myhuaweicloud.com -Token <apm-token> `
+  -AgentName "<agent-name>"
 ```
 
-> 凭据建议通过环境变量提供（`DSH_AGENTARTS_APM_TOKEN`），避免进入命令历史。
-
-也可以直接手工编辑 `~/.dsh/plugins/agentarts-instrumentation-dsh/config.json`
-（模板见 [config.example.json](config.example.json)）。
-
-查看当前配置摘要（不打印凭据内容）：
-
-```bash
-bash "$SCRIPT" status
-```
-
-关闭会话内容采集（敏感场景，热生效，无需重启）：
-
-```bash
-bash "$SCRIPT" --no-message-content
-```
-
-### 步骤三：重启 DSH
-
-`otel` 段在插件加载时绑定 OTLP 管线，**不支持热更新**，配置后必须重启（desktop 完全退出客户端，
-web 重启 `dsh web` 进程）。`features.*` 与 `agent_name` 支持热生效。
-
-### 卸载
-
-插件卸载由 DSH 自身完成：desktop 在 **Plugins** 页卸载，web 执行
-`dsh plugin --profile web remove agentarts-instrumentation-dsh`。
-配置文件不随卸载删除，如需清理请手动删除
-`~/.dsh/plugins/agentarts-instrumentation-dsh/`。
-
-### 为什么 `dist/plugin.mjs` 要入库
-
-DSH 从 Git 安装时拉的是**源码，不会运行构建**（`.gitignore` 中 `dist/*` 被忽略、仅保留 `dist/plugin.mjs`）。把构建产物提交进仓库，用户安装后即可直接加载，无需：
-
-- 授权 pnpm 在安装期执行 `prepare` 脚本（`allowBuilds`）
-- 访问 npm registry 下载 typescript / esbuild
-
-本包是零运行时依赖的单文件 bundle，因此产物入库后 Git 安装只需要一次 clone。
-
-## 兼容性
-
-- DSH：`engines.dsh = >=0.2.1-rc.2`（安装时校验，不设上界）。
-- Node：`>= 24.9.0`。
+配置完成后**重启 DSH** 生效；容器场景也可完全用环境变量提供配置，见接入指导「容器化部署」。

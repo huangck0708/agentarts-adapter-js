@@ -41695,7 +41695,7 @@ var PLUGIN_HOME = path.join(
 var CONFIG_PATH = path.join(PLUGIN_HOME, "config.json");
 var DEFAULT_CONFIG = {
   // 基础配置
-  version: "1.0.0-rc.5",
+  version: "1.0.0",
   enabled: true,
   agent_name: "",
   outputDir: path.join(PLUGIN_HOME, "data"),
@@ -41871,6 +41871,7 @@ function expandEnvPlaceholders(value, missing = /* @__PURE__ */ new Set()) {
 var DIRECT_ENV_OTEL_KEYS = KNOWN_OTEL_KEYS.filter(
   (key) => !DEPRECATED_OTEL_KEYS.includes(key)
 );
+var DIRECT_ENV_FEATURE_KEYS = ["debug", "captureMessageContent", "linkSubagentTrace"];
 function parseEnvBoolean(raw) {
   switch (raw.trim().toLowerCase()) {
     case "true":
@@ -41889,7 +41890,9 @@ function parseEnvBoolean(raw) {
 }
 function applyDirectEnvOverrides(config) {
   const otel = { ...config.otel ?? {} };
-  let changed = false;
+  const features = { ...config.features ?? {} };
+  let otelChanged = false;
+  let featuresChanged = false;
   for (const key of DIRECT_ENV_OTEL_KEYS) {
     const raw = process.env[key];
     if (raw === void 0 || raw === "") continue;
@@ -41903,9 +41906,24 @@ function applyDirectEnvOverrides(config) {
     } else {
       otel[key] = raw;
     }
-    changed = true;
+    otelChanged = true;
   }
-  return changed ? { ...config, otel } : config;
+  for (const key of DIRECT_ENV_FEATURE_KEYS) {
+    const raw = process.env[key];
+    if (raw === void 0 || raw === "") continue;
+    const parsed = parseEnvBoolean(raw);
+    if (parsed === void 0) {
+      console.warn(`[agentarts-dsh] env ${key} expects true/false, got "${raw}"; ignored`);
+      continue;
+    }
+    features[key] = parsed;
+    featuresChanged = true;
+  }
+  if (!otelChanged && !featuresChanged) return config;
+  const next = { ...config };
+  if (otelChanged) next.otel = otel;
+  if (featuresChanged) next.features = features;
+  return next;
 }
 var BOOLEAN_CONFIG_PATHS = [
   ["otel", "agentarts_agentops_otel_agent_apm_enable"],
@@ -41949,6 +41967,18 @@ function applyEnvLayer(config) {
     console.warn(`[agentarts-dsh] undefined env placeholder(s) kept as-is: ${[...missing].join(", ")}`);
   }
   return normalizeBooleanConfig(expanded);
+}
+function resolveReportingState(config) {
+  const otel = config?.otel ?? {};
+  const missing = [];
+  const apmWanted = otel.agentarts_agentops_otel_agent_apm_enable === true;
+  const apmEnabled = apmWanted && typeof otel.agentarts_agentops_apm_exporter_endpoint === "string" && otel.agentarts_agentops_apm_exporter_endpoint !== "" && typeof otel.agentarts_agentops_apm_token === "string" && otel.agentarts_agentops_apm_token !== "";
+  if (apmWanted && !apmEnabled) missing.push("APM (endpoint + token)");
+  const aomWanted = otel.agentarts_agentops_otel_agent_aom_enable === true;
+  const aomEnabled = aomWanted && typeof otel.agentarts_agentops_aom_exporter_endpoint === "string" && otel.agentarts_agentops_aom_exporter_endpoint !== "" && typeof otel.agentarts_agentops_aom_access_code === "string" && otel.agentarts_agentops_aom_access_code !== "" && typeof otel.agentarts_agentops_aom_prometheus_id === "string" && otel.agentarts_agentops_aom_prometheus_id !== "";
+  if (aomWanted && !aomEnabled) missing.push("AOM (endpoint + access code + prometheus id)");
+  const enabled = config?.enabled !== false;
+  return { apmEnabled, aomEnabled, ready: enabled && (apmEnabled || aomEnabled), missing };
 }
 function stripBom(text) {
   return text.charCodeAt(0) === 65279 ? text.slice(1) : text;
@@ -43056,7 +43086,7 @@ var import_exporter_trace_otlp_grpc = __toESM(require_src12(), 1);
 var import_exporter_metrics_otlp_grpc = __toESM(require_src14(), 1);
 
 // src/probe-version.generated.ts
-var PROBE_VERSION = "1.0.0-rc.5";
+var PROBE_VERSION = "1.0.0";
 
 // src/otel-reporter.ts
 var tracerProvider = null;
@@ -43074,6 +43104,16 @@ var SCOPE_NAME = "agentarts-instrumentation-dsh";
 var EXPORT_TIMEOUT_MS = 3e4;
 var EXPORT_MAX_ATTEMPTS = 3;
 var EXPORT_RETRY_BACKOFF_MS = [2e3, 8e3];
+var DEFAULT_MAX_EXPORT_BATCH_SIZE = 64;
+function resolveExportBatchSize(raw = process.env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE) {
+  if (raw === void 0 || raw.trim() === "") return DEFAULT_MAX_EXPORT_BATCH_SIZE;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    logError(`[agentarts-dsh] invalid OTEL_BSP_MAX_EXPORT_BATCH_SIZE "${raw}", using ${DEFAULT_MAX_EXPORT_BATCH_SIZE}`);
+    return DEFAULT_MAX_EXPORT_BATCH_SIZE;
+  }
+  return Math.floor(parsed);
+}
 function exportWithRetry(rawExport, payload, callback, label, describe, onSuccess) {
   let attempt = 0;
   const run = () => {
@@ -43104,6 +43144,50 @@ function exportWithRetry(rawExport, payload, callback, label, describe, onSucces
     });
   };
   run();
+}
+var DEFAULT_MAX_EXPORT_BYTES = 3 * 1024 * 1024;
+var SPAN_BASE_OVERHEAD_BYTES = 512;
+function resolveExportMaxBytes(raw = process.env.AGENTARTS_EXPORT_MAX_BYTES) {
+  if (raw === void 0 || raw.trim() === "") return DEFAULT_MAX_EXPORT_BYTES;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 64 * 1024) {
+    logError(`[agentarts-dsh] invalid AGENTARTS_EXPORT_MAX_BYTES "${raw}", using ${DEFAULT_MAX_EXPORT_BYTES}`);
+    return DEFAULT_MAX_EXPORT_BYTES;
+  }
+  return Math.floor(parsed);
+}
+function estimateSpanBytes(span) {
+  try {
+    const payload = {
+      name: span.name,
+      kind: span.kind,
+      attributes: span.attributes,
+      events: span.events,
+      status: span.status
+    };
+    return Buffer.byteLength(JSON.stringify(payload), "utf8") + SPAN_BASE_OVERHEAD_BYTES;
+  } catch {
+    return DEFAULT_MAX_EXPORT_BYTES;
+  }
+}
+function splitSpansBySize(spans, maxBytes = DEFAULT_MAX_EXPORT_BYTES, maxCount = Number.POSITIVE_INFINITY) {
+  const chunks = [];
+  let current = [];
+  let currentBytes = 0;
+  for (const span of spans) {
+    const size = estimateSpanBytes(span);
+    const wouldExceedBytes = current.length > 0 && currentBytes + size > maxBytes;
+    const wouldExceedCount = current.length >= maxCount;
+    if (wouldExceedBytes || wouldExceedCount) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(span);
+    currentBytes += size;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
 }
 var agentName = null;
 function setAgentName(name) {
@@ -43183,19 +43267,59 @@ function initOtel(config) {
       });
       const apmEndpoint = config.agentarts_agentops_apm_exporter_endpoint;
       const origTraceExport = traceExporter.export.bind(traceExporter);
+      const maxExportBytes = resolveExportMaxBytes();
       traceExporter.export = (spans, callback) => {
-        exportWithRetry(origTraceExport, spans, callback, "APM (Traces)", () => ({
+        const chunks = splitSpansBySize(spans, maxExportBytes);
+        if (chunks.length <= 1) {
+          exportWithRetry(origTraceExport, spans, callback, "APM (Traces)", () => ({
+            spanCount: spans.length,
+            endpoint: apmEndpoint
+          }));
+          return;
+        }
+        log("[agentarts-dsh] APM (Traces) splitting export by size", {
           spanCount: spans.length,
-          endpoint: apmEndpoint
-        }));
+          chunks: chunks.length,
+          maxExportBytes
+        });
+        let index = 0;
+        const sendNext = () => {
+          if (index >= chunks.length) {
+            callback({ code: import_core5.ExportResultCode.SUCCESS });
+            return;
+          }
+          const chunk = chunks[index];
+          index += 1;
+          exportWithRetry(
+            origTraceExport,
+            chunk,
+            (result) => {
+              if (result.code !== import_core5.ExportResultCode.SUCCESS) {
+                callback(result);
+                return;
+              }
+              sendNext();
+            },
+            "APM (Traces)",
+            () => ({
+              spanCount: chunk.length,
+              chunk: `${index}/${chunks.length}`,
+              endpoint: apmEndpoint
+            })
+          );
+        };
+        sendNext();
       };
+      const maxExportBatchSize = resolveExportBatchSize();
       tracerProvider = new import_sdk_trace_base.BasicTracerProvider({
         resource,
-        spanProcessors: [new import_sdk_trace_base.BatchSpanProcessor(traceExporter)]
+        spanProcessors: [new import_sdk_trace_base.BatchSpanProcessor(traceExporter, { maxExportBatchSize })]
       });
       tracer = tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION);
       log("[agentarts-dsh] APM (Traces) initialized", {
-        endpoint: config.agentarts_agentops_apm_exporter_endpoint
+        endpoint: config.agentarts_agentops_apm_exporter_endpoint,
+        maxExportBatchSize,
+        maxExportBytes
       });
     } catch (error) {
       logError("[agentarts-dsh] APM init failed:", error);
@@ -44329,6 +44453,14 @@ var DshMetricsPlugin = class {
       dsh.logger.info("[agentarts-dsh] collection is disabled");
       return;
     }
+    const reporting = resolveReportingState(config);
+    if (!reporting.ready) {
+      const detail = reporting.missing.length > 0 ? ` (incomplete: ${reporting.missing.join(", ")})` : "";
+      dsh.logger.info(
+        `[agentarts-dsh] not configured, plugin stays idle${detail}; set APM/AOM settings in ${CONFIG_PATH} or via environment variables`
+      );
+      return;
+    }
     const outputDir = resolveOutputDir(config);
     const logsDir2 = path4.join(outputDir, "logs");
     initLogger(logsDir2, config.features?.logRetentionDays ?? 14);
@@ -44350,12 +44482,15 @@ var DshMetricsPlugin = class {
       dsh.logger.warn(message);
       logError(message);
     }
-    if (config.otel) {
-      initOtel(config.otel);
-      log("[agentarts-dsh] OTel initialized");
-    } else {
-      log("[agentarts-dsh] OTel not configured (otel config missing), traces/metrics disabled");
-    }
+    initOtel({
+      ...config.otel,
+      agentarts_agentops_otel_agent_apm_enable: reporting.apmEnabled,
+      agentarts_agentops_otel_agent_aom_enable: reporting.aomEnabled
+    });
+    log("[agentarts-dsh] OTel initialized", {
+      apm: reporting.apmEnabled,
+      aom: reporting.aomEnabled
+    });
     const userId = config["user.id"] || os2.hostname();
     this.coordinator = new DshTraceCoordinator(config, userId, dsh.logger);
     this.coordinator.onTurnStart = (startTime, parentContext, subagentName, isSubagent) => {
