@@ -1,38 +1,34 @@
 /**
- * dsh-skill-obs — download AgentArts skills from OBS before the model runs.
+ * dsh-skill-obs — expose AgentArts skills backed by OBS archives.
  *
- * On mount the plugin starts downloading every skill declared in
- * `agent_metadata.skills` (skillId:skillName:skillVer, ...) from the user's OBS
- * bucket into the SFS mount directory. The download is awaited on the first
- * `agent/pre-step`, so the catalog assembled for the first model call already
- * sees the extracted skills.
- *
- * Directory injection is separate and static: cordis.patch.yml points
- * skill-filesystem.customSkillDirs at the same mount directory, so the path is
- * known to DSH long before the archives finish downloading.
+ * The metadata-rich `agent_metadata.skills_config` form registers a SkillProvider
+ * during mount. Its catalog comes directly from the platform metadata, and each
+ * archive is downloaded only when DSH calls `get()` for that skill. The legacy
+ * `agent_metadata.skills` form has no descriptions, so it retains the original
+ * eager download before the loader settles and lets skill-filesystem discover it.
  *
  * @module @agentarts/dsh-skill-obs
  */
 
 import { resolveConfig } from './src/config.js'
 import { prepareAll } from './src/prepare.js'
+import { ObsSkillProvider } from './src/provider.js'
 import { createLogger } from './src/log.js'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'dsh-skill-obs'
 
+/** The metadata-driven provider requires the skill registry during mount. */
+export const inject = ['skills']
+
 /**
- * Mount the downloader and wait for it during mount.
- *
- * `apply` returns a Promise, and Cordis's `_execute` awaits a promise returned by a plugin,
- * so `loader.await()` (which headless-runner awaits before creating the agent) does not finish
- * until every skill is downloaded and extracted. The catalog assembled at the first pre-step
- * therefore already sees the skills — awaiting on pre-step alone would be too late.
+ * Register the lazy provider, or preserve eager preparation for legacy metadata.
  *
  * @param {object} ctx - Cordis plugin context
  * @param {object} [rawConfig] - the row's config from cordis.patch.yml
+ * @param {object} [options] - test hooks forwarded to the lazy provider
  */
-export async function apply(ctx, rawConfig) {
+export async function apply(ctx, rawConfig, options = {}) {
   const config = resolveConfig(rawConfig)
   const log = createLogger(ctx, name)
   if (!config.enabled) {
@@ -40,7 +36,15 @@ export async function apply(ctx, rawConfig) {
     return
   }
 
-  const summary = await prepareAll(config, { log }).catch((error) => {
+  if (config.skillEntries !== undefined) {
+    ctx.skills.registerProvider((control) => new ObsSkillProvider(config, control, { ...options, log }))
+    log.info(`registered ${config.skillEntries.length} OBS skill(s) for lazy loading`)
+    return
+  }
+
+  // Legacy id:name:version entries cannot build a catalog before download.
+  // Keep awaiting their preparation so skill-filesystem sees the extracted files.
+  const summary = await prepareAll(config, options).catch((error) => {
     log.warn(`prepare failed: ${error instanceof Error ? error.message : String(error)}`)
     return { mountDir: config.mountDir, dirs: [], items: [], warnings: [String(error)] }
   })

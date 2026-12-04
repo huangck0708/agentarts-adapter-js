@@ -1,4 +1,4 @@
 {
   "name": "OBS 技能下载",
-  "description": "启动时从 OBS 全量拉取技能到挂载目录，首个模型调用前准备完成。"
+  "description": "基于 skills_config 提供技能目录并按需从 OBS 下载，兼容旧版启动全量准备。"
 }

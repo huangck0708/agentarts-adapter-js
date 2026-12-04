@@ -81,7 +81,7 @@ node -e "fetch('http://127.0.0.1:18092/invocations',{method:'POST',headers:{'con
 | `model_config.name` | `DSH_ACP_MODEL`（经 `applyModelConfig` 选中 `["agentarts-model","<name>"]`） |
 | `system_prompt` | `DSH_SYSTEM_PROMPT` |
 | `memory_config` | `DSH_ACP_CHILD_ENV` 内：`AGENTARTS_MEMORY_SPACE_ID`、`AGENTARTS_MEMORY_DATA_ENDPOINT`、`HUAWEICLOUD_SDK_MEMORY_API_KEY` |
-| `skills` + `user_bucket` | `DSH_ACP_CHILD_ENV` 内：`agent_metadata`（原样 JSON）、`AGENTRUN_DIR`、`AGENTRUN_SKILLS`、`AGENTRUN_USER_BUCKET`、`OBS_ENDPOINT` 等 |
+| `skills` / `skills_config` + `user_bucket` | `DSH_ACP_CHILD_ENV` 内：`agent_metadata`（技能字段子集）、`AGENTRUN_DIR`、`AGENTRUN_SKILLS`、`AGENTRUN_SKILLS_CONFIG`、`AGENTRUN_USER_BUCKET`、`OBS_ENDPOINT` 等；新版 `skills_config` 由 OBS provider 提供目录并按需下载 |
 | `mcp_config`（数组）| `AGENTRUN_ACP_MCP_SERVERS`（**全部** gateway 转 `mcpServers`，见 §5） |
 | 模型/记忆/MCP 的 `credential_provider_name` | 首个推理轮次用请求 WAT 换取缺失的凭证，启动 ACP 时注入 `MODEL_API_KEY`、记忆 key 和 MCP headers |
 

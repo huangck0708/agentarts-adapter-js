@@ -1,7 +1,7 @@
 {
   "name": "@agentarts/dsh-skill-obs",
   "version": "0.1.0",
-  "description": "Download AgentArts skills from OBS into the SFS mount directory before the first model call.",
+  "description": "List AgentArts skills from skills_config and download OBS archives on demand, with legacy eager preparation.",
   "private": true,
   "type": "module",
   "main": "./index.js",

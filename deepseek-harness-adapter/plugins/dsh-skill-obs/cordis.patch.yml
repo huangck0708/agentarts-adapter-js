@@ -1,20 +1,34 @@
 # AgentRun OBS skill bundle.
-# The mount directory is injected statically; the plugin fills it before the first model call.
+# skills_config supplies catalog metadata and is loaded lazily by the provider.
+# Legacy id:name:version skills still use the statically injected mount directory.
 - insert:
     - id: dsh-skill-obs
       name: '@agentarts/dsh-skill-obs'
       config:
-        enabled: !!js Boolean(process.env.agent_metadata || process.env.AGENTRUN_SKILLS)
+        enabled: !!js Boolean(process.env.agent_metadata || process.env.AGENTRUN_SKILLS || process.env.AGENTRUN_SKILLS_CONFIG)
         mountDir: !!js (process.env.AGENTRUN_DIR || '/home/agentarts') + '/skills'
         region: !!js process.env.HUAWEICLOUD_SDK_REGION || 'cn-southwest-2'
-        # Default: reuse a valid extracted skill (cache). Set AGENTRUN_SKILLS_FORCE_REFRESH=1 to force re-download.
+        # Reuse a valid extracted skill by default. Set AGENTRUN_SKILLS_FORCE_REFRESH=1 to force re-download on use.
         forceRefresh: !!js process.env.AGENTRUN_SKILLS_FORCE_REFRESH === '1'
 
-# Point the DSH skill loader at the same mount directory. Later patch layers may override this.
-# !!js only accepts scalars, so the directory list uses a block sequence of scalar expressions.
+# Only the legacy format needs directory discovery. A skills_config catalog is
+# supplied by dsh-skill-obs itself, so mounting this root too would duplicate names.
 - id: skill-filesystem
   config:
     includeDefaultRoots: true
-    customSkillDirs:
-      - !!js (process.env.AGENTRUN_DIR || '/home/agentarts') + '/skills'
+    customSkillDirs: !!js >-
+      (() => {
+        const directory = (process.env.AGENTRUN_DIR || '/home/agentarts') + '/skills';
+        if (process.env.AGENTRUN_SKILLS_CONFIG) return [];
+        const raw = process.env.agent_metadata;
+        if (!raw) return [directory];
+        try {
+          const parsed = JSON.parse(raw);
+          const metadata = parsed.agent_metadata ?? parsed;
+          const configured = metadata.skills_config;
+          return configured !== undefined && configured !== null && configured !== '' ? [] : [directory];
+        } catch {
+          return [directory];
+        }
+      })()
     watch: false

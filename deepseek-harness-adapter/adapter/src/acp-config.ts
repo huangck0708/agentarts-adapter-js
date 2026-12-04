@@ -40,7 +40,11 @@ export async function loadHostedDshConfig(
 function buildRuntimeConfig(config: AdapterConfig, env: NodeJS.ProcessEnv,
     childEnvOverrides: Record<string, string>, credentials?: ResolvedCredentials): RuntimeConfig {
     const childEnv = buildChildEnv(config, env, credentials)
-    childEnv.agent_metadata = JSON.stringify({ skills: config.skills, user_bucket: config.metadata.user_bucket })
+    childEnv.agent_metadata = JSON.stringify({
+        skills: config.skills,
+        skills_config: config.metadata.skills_config,
+        user_bucket: config.metadata.user_bucket,
+    })
     if (config.allowedTools !== null) {
         childEnv.AGENTARTS_ALLOWED_TOOLS = JSON.stringify(config.allowedTools)
     }

@@ -427,7 +427,7 @@ export function buildChildEnv(
       parentEnv['OS_REGION_NAME'] ??
       'cn-southwest-2';
   }
-  // dsh-skill-obs reads agent_metadata (skills/user_bucket) and the OBS signing credentials.
+  // dsh-skill-obs reads agent_metadata (skills/skills_config/user_bucket) and OBS signing credentials.
   env['agent_metadata'] = JSON.stringify(config.metadata);
   for (const key of [
     'HUAWEICLOUD_SDK_AK',
@@ -438,6 +438,8 @@ export function buildChildEnv(
     'OS_REGION_NAME',
     'AGENTRUN_DIR',
     'AGENTRUN_SKILLS',
+    'AGENTRUN_SKILLS_CONFIG',
+    'AGENTRUN_SKILLS_FORCE_REFRESH',
     'AGENTRUN_USER_BUCKET',
     'AGENTRUN_SKILLS_OBS_ENDPOINT',
     'OBS_ENDPOINT',

@@ -12,10 +12,18 @@ describe('buildLaunchSpec', () => {
         vi.stubEnv('DSH_HOME', home)
         vi.stubEnv('AGENT_RUNTIME_TYPE', 'DSH_HEADLESS')
         vi.stubEnv('DSH_CLOUD_PERF', 'stream')
+        vi.stubEnv('agent_metadata', JSON.stringify({
+            skills_config: { 'skill-id': { name: 'json-processor', description: 'Format JSON', version: '1.0.0' } },
+            user_bucket: 'skill-bucket',
+        }))
         try {
             const request = { sessionId: 'external', prompt: 'p', eventId: 'e', attempt: 1 }
             const first = buildLaunchSpec(request, '')
             expect(first.args).toEqual(['--profile', 'headless', '--json', '-'])
+            expect(JSON.parse(first.env.agent_metadata)).toEqual({
+                skills_config: { 'skill-id': { name: 'json-processor', description: 'Format JSON', version: '1.0.0' } },
+                user_bucket: 'skill-bucket',
+            })
             expect(first.confirmFinal?.({ type: 'final', sessionId: 'native', text: 'answer', reason: { kind: 'done' } })).toMatchObject({ sessionId: 'external' })
             const second = buildLaunchSpec(request, '')
             expect(second.args).toEqual(['--profile', 'headless', '--json', '--session-id', 'native', '-'])

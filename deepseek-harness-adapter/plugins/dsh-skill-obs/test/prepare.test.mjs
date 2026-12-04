@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import http from 'node:http'
 import { zipSync } from 'fflate'
 
-import { prepareAll, extractZip } from '../src/prepare.js'
+import { prepareAll, prepareOne, extractZip } from '../src/prepare.js'
 import { parseSkillRefs } from '../src/config.js'
 
 const SKILL_MD = `---
@@ -216,6 +216,51 @@ test('prepareAll uses the official ObsClient for the real OBS endpoint', async (
     assert.equal(getCall.Bucket, 'bucket-a')
     assert.equal(getCall.Key, 'agentarts/skills/id-1/json-processor.zip')
     assert.match(getCall.SaveAsFile, /\.download-json-processor-.*\.zip$/)
+  } finally {
+    rmSync(mountDir, { recursive: true, force: true })
+  }
+})
+
+test('prepareOne removes a partial archive after an OBS failure', async () => {
+  const mountDir = mkdtempSync(join(tmpdir(), 'skill-obs-'))
+  try {
+    const [ref] = parseSkillRefs('id-1:json-processor:v1')
+    const item = await prepareOne(configFor('', mountDir, 'id-1:json-processor:v1'), ref, {
+      credentialFactory: async () => ({ ak: 'A', sk: 'S' }),
+      obsClientFactory: () => ({
+        async getObject(params) {
+          writeFileSync(params.SaveAsFile, 'partial')
+          return { CommonMsg: { Status: 500 } }
+        },
+      }),
+    })
+    assert.equal(item.ok, false)
+    assert.match(item.error, /OBS 500/)
+    assert.equal(readdirSync(mountDir).some((name) => name.endsWith('.zip')), false)
+  } finally {
+    rmSync(mountDir, { recursive: true, force: true })
+  }
+})
+
+test('forceRefresh=true downloads and replaces a valid legacy cache', async () => {
+  const mountDir = mkdtempSync(join(tmpdir(), 'skill-obs-'))
+  try {
+    const target = join(mountDir, 'json-processor')
+    mkdirSync(target, { recursive: true })
+    writeFileSync(join(target, 'SKILL.md'), '---\nname: json-processor\ndescription: Old cache\n---\n\nOld cached body\n')
+    let fetches = 0
+    const summary = await prepareAll(configFor('https://obs.test', mountDir, 'id-1:json-processor:v1'), {
+      fetchImpl: async () => {
+        fetches += 1
+        return new Response(Buffer.from(makeZip()))
+      },
+    })
+    assert.equal(fetches, 1)
+    assert.equal(summary.items[0].ok, true)
+    assert.notEqual(summary.items[0].cached, true)
+    const refreshed = readFileSync(join(target, 'SKILL.md'), 'utf8')
+    assert.match(refreshed, /# JSON Processor/)
+    assert.doesNotMatch(refreshed, /Old cached body/)
   } finally {
     rmSync(mountDir, { recursive: true, force: true })
   }

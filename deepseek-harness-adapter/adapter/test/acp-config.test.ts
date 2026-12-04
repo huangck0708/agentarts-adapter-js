@@ -16,6 +16,9 @@ it('loads wrapped #14 metadata with scoped credentials and both deployment MCP g
                     { id: 'second', endpoint: 'https://second.example/mcp' },
                 ],
                 skills: 'sample:Skill:1',
+                skills_config: {
+                    'skill-id': { name: 'json-processor', description: 'Format JSON', version: '1.0.0' },
+                },
                 user_bucket: 'skill-bucket',
             },
         }),
@@ -44,7 +47,11 @@ it('loads wrapped #14 metadata with scoped credentials and both deployment MCP g
     })
     expect(resolved.acpEnv.AGENTARTS_PROTOCOL_TOKEN).toBeUndefined()
     expect(Object.values(resolved.acpEnv)).not.toContain('request-wat')
-    expect(JSON.parse(resolved.acpEnv.agent_metadata)).toEqual({ skills: 'sample:Skill:1', user_bucket: 'skill-bucket' })
+    expect(JSON.parse(resolved.acpEnv.agent_metadata)).toEqual({
+        skills: 'sample:Skill:1',
+        skills_config: { 'skill-id': { name: 'json-processor', description: 'Format JSON', version: '1.0.0' } },
+        user_bucket: 'skill-bucket',
+    })
     expect(resolved.deployedMcpServers).toEqual([
         { name: 'first', type: 'http', url: 'https://first.example/mcp',
             headers: [{ name: 'Authorization', value: 'Bearer mcp-provider-key' }] },

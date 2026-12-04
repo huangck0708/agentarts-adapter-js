@@ -12,13 +12,16 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { parse } from 'yaml'
 
-/** Validate a frontmatter block; returns an error message, or undefined when valid. */
-export function validateFrontmatter(frontmatter) {
+/** Validate a frontmatter block, optionally requiring its declared skill name. */
+export function validateFrontmatter(frontmatter, expectedName) {
   const data = parse(frontmatter, { logLevel: 'silent' })
   if (typeof data !== 'object' || data === null || Array.isArray(data)) {
     return 'frontmatter is not a mapping'
   }
   if (typeof data.name !== 'string' || data.name.trim() === '') return 'frontmatter requires name'
+  if (expectedName !== undefined && data.name !== expectedName) {
+    return `frontmatter name "${data.name}" does not match "${expectedName}"`
+  }
   if (typeof data.description !== 'string' || data.description.trim() === '') {
     return 'frontmatter requires description'
   }
@@ -38,9 +41,10 @@ function quoteDescription(frontmatter) {
  * Repair SKILL.md in place when the description needs quoting.
  *
  * @param {string} skillMdPath - absolute path of the extracted SKILL.md
+ * @param {string} [expectedName] - required skill name from the platform reference
  * @returns {{fixed: string[], error?: string}} applied fixes and remaining error
  */
-export function fixFrontmatter(skillMdPath) {
+export function fixFrontmatter(skillMdPath, expectedName) {
   const raw = readFileSync(skillMdPath, 'utf8')
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/)
   if (match === null) return { fixed: [], error: 'missing YAML frontmatter' }
@@ -48,7 +52,7 @@ export function fixFrontmatter(skillMdPath) {
 
   const errorOf = (text) => {
     try {
-      return validateFrontmatter(text)
+      return validateFrontmatter(text, expectedName)
     } catch (error) {
       return error instanceof Error ? error.message : String(error)
     }

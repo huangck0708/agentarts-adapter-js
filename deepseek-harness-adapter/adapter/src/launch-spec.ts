@@ -46,7 +46,11 @@ function nativeHeadlessSpec(req: RoundRequest, env: Record<string, string>): Lau
     const config = loadAdapterConfig()
     Object.assign(env, buildChildEnv(config))
     if (!env[MODEL_API_KEY_ENV] && env.DEEPSEEK_API_KEY) env[MODEL_API_KEY_ENV] = env.DEEPSEEK_API_KEY
-    env.agent_metadata = JSON.stringify({ skills: config.skills, user_bucket: config.metadata.user_bucket })
+    env.agent_metadata = JSON.stringify({
+        skills: config.skills,
+        skills_config: config.metadata.skills_config,
+        user_bucket: config.metadata.user_bucket,
+    })
     if (config.allowedTools !== null) env.AGENTARTS_ALLOWED_TOOLS = JSON.stringify(config.allowedTools)
     const directory = join(config.dsh.dshHome, 'agentarts-headless-sessions')
     const key = createHash('sha256').update(req.sessionId).digest('hex')

@@ -106,6 +106,8 @@ describe('child env injection', () => {
       HUAWEICLOUD_SDK_SK: 'obs-sk',
       HUAWEICLOUD_SDK_SECURITY_TOKEN: 'obs-sts',
       AGENTRUN_DIR: '/home/agentarts',
+      AGENTRUN_SKILLS_CONFIG: '{"skill-id":{"name":"json-processor","description":"Format JSON"}}',
+      AGENTRUN_SKILLS_FORCE_REFRESH: '1',
       DSH_AGENTARTS_BROWSER_ENABLED: 'auto',
       DSH_AGENTARTS_BROWSER_NAME: 'browser-wj-01',
       DSH_AGENTARTS_BROWSER_API_KEY: 'browser-key',
@@ -124,6 +126,8 @@ describe('child env injection', () => {
     expect(env['HUAWEICLOUD_SDK_SK']).toBe('obs-sk');
     expect(env['HUAWEICLOUD_SDK_SECURITY_TOKEN']).toBe('obs-sts');
     expect(env['AGENTRUN_DIR']).toBe('/home/agentarts');
+    expect(env['AGENTRUN_SKILLS_CONFIG']).toBe('{"skill-id":{"name":"json-processor","description":"Format JSON"}}');
+    expect(env['AGENTRUN_SKILLS_FORCE_REFRESH']).toBe('1');
     expect(env['DSH_AGENTARTS_BROWSER_ENABLED']).toBe('auto');
     expect(env['DSH_AGENTARTS_BROWSER_NAME']).toBe('browser-wj-01');
     expect(env['DSH_AGENTARTS_BROWSER_API_KEY']).toBe('browser-key');
