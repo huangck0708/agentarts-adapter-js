@@ -10,6 +10,8 @@
 | --- | --- | --- |
 | `dsh-agentarts-memory/` | `@agentarts/dsh-agentarts-memory` | AgentArts 记忆：召回、工具、自动采集 |
 | `dsh-skill-obs/` | `@agentarts/dsh-skill-obs` | OBS 技能下载到 `<AGENTRUN_DIR>/skills` |
+| `dsh-agentarts-tool-policy/` | `@agentarts/dsh-agentarts-tool-policy` | 按 `allowed_tools` 收窄可见工具 |
+| `dsh-agentarts-browser/` | `@agentarts/dsh-agentarts-browser` | AgentArts 浏览器沙箱：会话驱动、页面操作、截图、资源/profile 管理 |
 | `agentarts-instrumentation-dsh/` | `agentarts-instrumentation-dsh` | AgentArts 可观测（APM/AOM）；vendor 自上游 release，env 优先配置 |
 | [dsh-agentarts-assistant-stream/](dsh-agentarts-assistant-stream/README.md) | `@agentarts/dsh-agentarts-assistant-stream` | ACP 与 Headless 的实时助手预览 |
 | [dsh-agentarts-task-optimizer/](dsh-agentarts-task-optimizer/README.md) | `@agentarts/dsh-agentarts-task-optimizer` | 按模型能力筛选工具，可选批处理提示 |

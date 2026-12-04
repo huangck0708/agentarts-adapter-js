@@ -87,6 +87,8 @@ node -e "fetch('http://127.0.0.1:18092/invocations',{method:'POST',headers:{'con
 
 **其他环境变量**（`HUAWEICLOUD_SDK_AK/SK`、`OBS_ENDPOINT`、`AGENTRUN_DIR`、`DEEPSEEK_API_KEY` 等）：这些部署配置经白名单或 `DSH_ACP_CHILD_ENV` 注入 ACP 子进程。
 
+**浏览器沙箱**（可选）：`agent_metadata` 没有对应字段，按部署环境变量配置。`DSH_AGENTARTS_BROWSER_*`（整段前缀）、`HUAWEICLOUD_SDK_BROWSER_API_KEY`、`AGENTARTS_SDK_PATH` 由 `BROWSER_CHILD_ENV_PATTERN` 按名透传进 ACP 子进程；未配置 `DSH_AGENTARTS_BROWSER_NAME` 时 `@agentarts/dsh-agentarts-browser` 保持不注册任何工具（`enabled: auto`），配置即激活。控制面凭据由 SDK 凭据链解析（`HUAWEICLOUD_SDK_AK/SK` → `~/.huaweicloud/credentials` → 实例元数据），插件不做 env 预检；配置了数据面端点时建会话不调控制面。
+
 ## 4. 一次请求的完整时序
 
 ```mermaid
@@ -139,6 +141,7 @@ mcp_config[i] → { name: serverName, type: 'http', url: endpoint,
 |---|---|---|
 | `@agentarts/dsh-agentarts-memory` | 记忆召回（`huawei_memory_search` 查长期记忆）、`huawei_memory_save`（存短期记忆，平台自动提取长期记忆） | acp profile bundles + vendor；env 经 `DSH_ACP_CHILD_ENV` 注入 |
 | `@agentarts/dsh-skill-obs` | 从 OBS 下载技能到 `<AGENTRUN_DIR>/skills` | 同上；`AGENTRUN_DIR` 为基目录，技能落 `<dir>/skills` |
+| `@agentarts/dsh-agentarts-browser` | 驱动 AgentArts 浏览器沙箱（`agentarts_browser`）并管理资源/profile（`agentarts_browser_admin`） | acp profile bundles + vendor（依赖 `@huaweicloud/agentarts-sdk`）；env 经 `BROWSER_CHILD_ENV_PATTERN` 白名单透传，配了 `DSH_AGENTARTS_BROWSER_NAME` 才激活 |
 | `agentarts-instrumentation-dsh` | 采集 DSH trace/metric 上报 AgentArts APM/AOM | acp profile bundles + vendor；APM/AOM 配置优先走环境变量（`INSTRUMENTATION_ENV`，大写输入归一化为插件小写键）经白名单透传子进程 |
 
 **vendor 依赖落地**（`materializeHostPlugins` + `installProfileDependencies`）保留：插件依赖（`esdk-obs-nodejs`、`fflate`、`@huaweicloud/agentarts-sdk`）必须安装才能运行，且**依赖指纹未变时跳过重复安装**。`agentarts-instrumentation-dsh` 为单文件 bundle，无运行时依赖。
@@ -150,6 +153,7 @@ mcp_config[i] → { name: serverName, type: 'http', url: endpoint,
 | 模型路线 | `set_config_option` 为 `["agentarts-model","<model_name>"]`（不再回退 `deepseek-official`） |
 | 记忆召回 | 模型主动调 `huawei_memory_search`，能答出记忆中的人名/项目代号 |
 | OBS 技能 | `<AGENTRUN_DIR>/skills/` 下有 `json-processor/`、`markdown-formatter/`，模型能列出 |
+| 浏览器沙箱（可选） | 配了 `DSH_AGENTARTS_BROWSER_NAME` 时模型可调 `agentarts_browser` 打开网页、截图；未配置时两个浏览器工具都不出现 |
 | MCP | 能调 `mcp__<gateway>__12306_query_train_tickets` 返回真实车次 |
 | 插件激活 | 无 `did not activate`、无 `JsonSchemaError` |
 

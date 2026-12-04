@@ -1,0 +1,40 @@
+# dsh-agentarts-browser bundle layer.
+#
+# One Host row. The plugin is *inert* until a browser resource is configured:
+#   enabled: auto   -> active once DSH_AGENTARTS_BROWSER_NAME (or browserName
+#                      below) names a resource; otherwise it registers nothing
+#   enabled: true    -> active with no resource name, so agentarts_browser_admin
+#                      can list resources before one is chosen
+#   enabled: false   -> never active
+#
+# Deployment coordinates come from the environment, not from this row:
+#   DSH_AGENTARTS_BROWSER_NAME           browser resource to start sessions on
+#   DSH_AGENTARTS_BROWSER_API_KEY        data-plane key (API_KEY auth)
+#   HUAWEICLOUD_SDK_AK / _SK             control-plane signing; the SDK also accepts
+#                                        ~/.huaweicloud/credentials and instance metadata
+#   DSH_AGENTARTS_BROWSER_AUTH_TYPE      API_KEY (default) or IAM
+#   DSH_AGENTARTS_BROWSER_DATA_ENDPOINT  data-plane override; discovered otherwise
+#   DSH_AGENTARTS_BROWSER_REGION         falls back to HUAWEICLOUD_SDK_REGION
+#   AGENTARTS_SDK_PATH                   built @huaweicloud/agentarts-sdk fallback
+#
+# The keys below are fallbacks for a local run without env exports; the
+# environment wins whenever it is set. You can also flip the single row off in
+# Plugins instead of editing this file.
+- insert:
+    - id: dsh-agentarts-browser
+      name: '@agentarts/dsh-agentarts-browser'
+      config:
+        enabled: auto
+        browserName: ''            # fallback: $DSH_AGENTARTS_BROWSER_NAME
+        sessionName: ''            # fallback: dsh-<DSH session id>
+        authType: API_KEY          # API_KEY | IAM
+        apiKey: ''                 # fallback: $DSH_AGENTARTS_BROWSER_API_KEY
+        dataEndpoint: ''           # fallback: the resource's access_endpoint
+        region: ''                 # fallback: $HUAWEICLOUD_SDK_REGION
+        sessionTimeout: 900        # seconds before the service reclaims the sandbox
+        idleTtlMs: 900000          # release an idle sandbox after 15 minutes
+        screenshotDir: ''          # fallback: <cwd>/.agentarts-browser
+        maxScreenshotBytes: 4194304
+        maxTextBytes: 16000
+        sdkPath: ''                # fallback: $AGENTARTS_SDK_PATH
+        debug: false

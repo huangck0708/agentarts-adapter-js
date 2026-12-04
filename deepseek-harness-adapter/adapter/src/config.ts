@@ -7,6 +7,7 @@ import {
   AGENT_METADATA_ALIAS_ENV,
   AGENT_METADATA_ENV,
   BASE_CHILD_ENV,
+  BROWSER_CHILD_ENV_PATTERN,
   DATALAKE_CHILD_ENV_PATTERN,
   MCP_URL_ENV_PATTERN,
   MODEL_API_KEY_ENV,
@@ -387,7 +388,9 @@ export function buildChildEnv(
   for (const [key, value] of Object.entries(parentEnv)) {
     if (
       value !== undefined &&
-      (DATALAKE_CHILD_ENV_PATTERN.test(key) || MCP_URL_ENV_PATTERN.test(key))
+      (DATALAKE_CHILD_ENV_PATTERN.test(key) ||
+        MCP_URL_ENV_PATTERN.test(key) ||
+        BROWSER_CHILD_ENV_PATTERN.test(key))
     ) {
       env[key] = value;
     }

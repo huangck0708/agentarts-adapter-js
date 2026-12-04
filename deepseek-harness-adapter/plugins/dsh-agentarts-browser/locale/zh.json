@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "AgentArts 浏览器",
+    "description": "在 DSH 里驱动华为云 AgentArts 浏览器沙箱：打开网页、点击、输入、滚动、读取页面信息并截图，另附浏览器资源与 profile 管理工具。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -106,6 +106,12 @@ describe('child env injection', () => {
       HUAWEICLOUD_SDK_SK: 'obs-sk',
       HUAWEICLOUD_SDK_SECURITY_TOKEN: 'obs-sts',
       AGENTRUN_DIR: '/home/agentarts',
+      DSH_AGENTARTS_BROWSER_ENABLED: 'auto',
+      DSH_AGENTARTS_BROWSER_NAME: 'browser-wj-01',
+      DSH_AGENTARTS_BROWSER_API_KEY: 'browser-key',
+      HUAWEICLOUD_SDK_BROWSER_API_KEY: 'browser-key-alias',
+      AGENTARTS_SDK_PATH: '/opt/agentarts-sdk',
+      DSH_AGENTARTS_GATEWAY_ENABLED: 'true',
     });
     expect(env['PATH']).toBe('/bin');
     // Upper-case alias stays out; the document-defined lower-case object is injected for dsh-skill-obs.
@@ -118,6 +124,13 @@ describe('child env injection', () => {
     expect(env['HUAWEICLOUD_SDK_SK']).toBe('obs-sk');
     expect(env['HUAWEICLOUD_SDK_SECURITY_TOKEN']).toBe('obs-sts');
     expect(env['AGENTRUN_DIR']).toBe('/home/agentarts');
+    expect(env['DSH_AGENTARTS_BROWSER_ENABLED']).toBe('auto');
+    expect(env['DSH_AGENTARTS_BROWSER_NAME']).toBe('browser-wj-01');
+    expect(env['DSH_AGENTARTS_BROWSER_API_KEY']).toBe('browser-key');
+    expect(env['HUAWEICLOUD_SDK_BROWSER_API_KEY']).toBe('browser-key-alias');
+    expect(env['AGENTARTS_SDK_PATH']).toBe('/opt/agentarts-sdk');
+    // Only the browser capability keys cross the whitelist; other AgentArts switches stay out.
+    expect(env['DSH_AGENTARTS_GATEWAY_ENABLED']).toBeUndefined();
     expect(env['DEEPSEEK_API_KEY']).toBe('model-secret');
     expect(env['MODEL_API_KEY']).toBe('model-secret');
     expect(env['HUAWEICLOUD_SDK_MEMORY_API_KEY']).toBe('memory-secret');
@@ -194,6 +207,7 @@ describe('profile rendering', () => {
       '@agentarts/dsh-agentarts-memory',
       '@agentarts/dsh-skill-obs',
       '@agentarts/dsh-agentarts-tool-policy',
+      '@agentarts/dsh-agentarts-browser',
       'agentarts-instrumentation-dsh',
     ]);
     expect(manifest.dependencies['@agentarts/dsh-agentarts-memory']).toBe(
@@ -202,6 +216,9 @@ describe('profile rendering', () => {
     expect(manifest.dependencies['@agentarts/dsh-skill-obs']).toBe('file:./vendor/dsh-skill-obs');
     expect(manifest.dependencies['@agentarts/dsh-agentarts-tool-policy']).toBe(
       'file:./vendor/dsh-agentarts-tool-policy',
+    );
+    expect(manifest.dependencies['@agentarts/dsh-agentarts-browser']).toBe(
+      'file:./vendor/dsh-agentarts-browser',
     );
     expect(manifest.dependencies['agentarts-instrumentation-dsh']).toBe(
       'file:./vendor/agentarts-instrumentation-dsh',
@@ -219,6 +236,23 @@ describe('profile rendering', () => {
     expect(
       existsSync(
         join(rendered.profileDir, 'node_modules', '@agentarts', 'dsh-agentarts-tool-policy', 'index.js'),
+      ),
+    ).toBe(true);
+    expect(
+      existsSync(
+        join(rendered.profileDir, 'node_modules', '@agentarts', 'dsh-agentarts-browser', 'index.js'),
+      ),
+    ).toBe(true);
+    expect(
+      existsSync(
+        join(
+          rendered.profileDir,
+          'node_modules',
+          '@agentarts',
+          'dsh-agentarts-browser',
+          'src',
+          'session-manager.js',
+        ),
       ),
     ).toBe(true);
     expect(
@@ -253,6 +287,14 @@ describe('profile rendering', () => {
     expect(memoryPatch).toContain("name: '@agentarts/dsh-agentarts-memory'");
     expect(memoryPatch).toContain('mode: tool');
     expect(memoryPatch).not.toContain('memory-secret');
+    const browserPatch = readFileSync(
+      join(rendered.profileDir, 'vendor', 'dsh-agentarts-browser', 'cordis.patch.yml'),
+      'utf8',
+    );
+    expect(browserPatch).toContain('id: dsh-agentarts-browser');
+    expect(browserPatch).toContain("name: '@agentarts/dsh-agentarts-browser'");
+    expect(browserPatch).toContain('enabled: auto');
+    expect(browserPatch).not.toContain('browser-secret');
     expect(readFileSync(join(rendered.profileDir, 'cordis.yml'), 'utf8')).toContain('[]');
     expect(rendered.renderedPatch).not.toContain('model-secret');
     expect(rendered.renderedPatch).not.toContain('mcp-secret');

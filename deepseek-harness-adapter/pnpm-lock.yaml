@@ -59,7 +59,11 @@ importers:
       ws:
         specifier: ^8.18.0
         version: 8.23.0
-
+  plugins/dsh-agentarts-browser:
+    dependencies:
+      '@huaweicloud/agentarts-sdk':
+        specifier: 0.0.7
+        version: 0.0.7(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0)(zod@4.6.7)
   plugins/dsh-agentarts-assistant-stream:
     devDependencies:
       '@deepseek-ai/cordis':

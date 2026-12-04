@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { readInstrumentationChildEnv } from '@agentarts/harness-dsh-shared'
+import { BROWSER_CHILD_ENV_PATTERN, readInstrumentationChildEnv } from '@agentarts/harness-dsh-shared'
 
 interface Metadata {
     system_prompt?: string
@@ -36,6 +36,9 @@ export function readMetadata(env: NodeJS.ProcessEnv): Metadata {
  * `AGENTRUN_DIR` is forwarded because the plugin patches evaluate it inside the
  * child (`!!js` config expressions) to locate the skills and session-store
  * mounts; without it the mounts silently fall back to `/home/agentarts`.
+ *
+ * `DSH_AGENTARTS_BROWSER_*` and its two aliases are forwarded by name pattern:
+ * the browser sandbox is a per-deployment capability, not a platform credential.
  */
 export function childEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
     const names = new Set(['PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'SYSTEMROOT', 'WINDIR',
@@ -45,7 +48,7 @@ export function childEnvironment(env: NodeJS.ProcessEnv): Record<string, string>
         'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
         'NODE_TLS_REJECT_UNAUTHORIZED'])
     const filtered = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] =>
-        typeof entry[1] === 'string' && names.has(entry[0].toUpperCase())))
+        typeof entry[1] === 'string' && (names.has(entry[0].toUpperCase()) || BROWSER_CHILD_ENV_PATTERN.test(entry[0]))))
     // Observation keys go to the child with the plugin's canonical lower-case names.
     return { ...filtered, ...readInstrumentationChildEnv(env) }
 }

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "AgentArts browser",
+    "description": "Drive a Huawei Cloud AgentArts cloud browser sandbox from DSH: open pages, click, type, scroll, read page state and take screenshots, plus tools to manage browser resources and saved profiles.",
+    "detail": "docs/DETAIL.md"
+  }
+}

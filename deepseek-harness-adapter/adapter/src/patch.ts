@@ -168,6 +168,13 @@ const HOST_PLUGINS: readonly HostPlugin[] = [
     source: '../../plugins/dsh-agentarts-tool-policy/',
   },
   {
+    package: '@agentarts/dsh-agentarts-browser',
+    vendor: 'vendor/dsh-agentarts-browser',
+    source: '../../plugins/dsh-agentarts-browser/',
+    // The SDK browser client is a runtime dependency of this bundle.
+    withDependencies: true,
+  },
+  {
     // Vendored from the upstream release tarball; see plugins/agentarts-instrumentation-dsh/VENDORED.md.
     package: 'agentarts-instrumentation-dsh',
     vendor: 'vendor/agentarts-instrumentation-dsh',

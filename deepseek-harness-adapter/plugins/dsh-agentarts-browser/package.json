@@ -1,0 +1,40 @@
+{
+  "name": "@agentarts/dsh-agentarts-browser",
+  "version": "0.1.0",
+  "description": "Huawei Cloud AgentArts cloud browser for DeepSeek Harness: drive a managed browser sandbox and manage browser resources and profiles from two Host tools.",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node --check index.js",
+    "test": "node --test \"test/*.test.mjs\"",
+    "clean": "node ../../scripts/clean.mjs"
+  },
+  "dependencies": {
+    "@huaweicloud/agentarts-sdk": "0.0.7"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

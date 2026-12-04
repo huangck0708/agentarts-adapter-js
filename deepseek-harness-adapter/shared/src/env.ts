@@ -48,6 +48,16 @@ export const DATALAKE_CHILD_ENV_PATTERN = /^AGENTRUN_DATALAKE_[A-Z0-9_]+$/;
 export const MCP_URL_ENV_PATTERN = /^MCP_[A-Z0-9_]+_URL$/;
 
 /**
+ * AgentArts browser sandbox coordinates consumed inside the DSH process by the
+ * `@agentarts/dsh-agentarts-browser` bundle: the plugin's own
+ * `DSH_AGENTARTS_BROWSER_*` names plus the two aliases it also accepts (the SDK's
+ * data-plane API key and a path to a locally built SDK copy). These configure a
+ * capability, not a platform credential, so they cross the whitelist verbatim.
+ */
+export const BROWSER_CHILD_ENV_PATTERN =
+  /^(?:DSH_AGENTARTS_BROWSER_[A-Z0-9_]+|HUAWEICLOUD_SDK_BROWSER_API_KEY|AGENTARTS_SDK_PATH)$/;
+
+/**
  * AgentArts observation env contract for agentarts-instrumentation-dsh, named after the repo's
  * UPPER_CASE convention. The plugin itself reads its same-name otel keys in lower case from
  * `process.env` (its KNOWN_OTEL_KEYS contract), so the DSH child receives the lower-case

@@ -51,4 +51,26 @@ describe('managed harness configuration', () => {
         expect(config.acpEnv['resource_type']).toBe('agent')
         expect(config.acpEnv['AGENTARTS_AGENTOPS_APM_TOKEN']).toBeUndefined()
     })
+
+    it('passes the browser sandbox environment to the child by name', () => {
+        const config = loadConfig({
+            PATH: 'bin',
+            DSH_AGENTARTS_BROWSER_ENABLED: 'auto',
+            DSH_AGENTARTS_BROWSER_NAME: 'browser-wj-01',
+            DSH_AGENTARTS_BROWSER_AUTH_TYPE: 'API_KEY',
+            DSH_AGENTARTS_BROWSER_API_KEY: 'browser-key',
+            HUAWEICLOUD_SDK_BROWSER_API_KEY: 'browser-key-alias',
+            AGENTARTS_SDK_PATH: '/opt/agentarts-sdk',
+            DSH_AGENTARTS_GATEWAY_ENABLED: 'true',
+            UNRELATED_SECRET: 'nope',
+        })
+        expect(config.acpEnv['DSH_AGENTARTS_BROWSER_ENABLED']).toBe('auto')
+        expect(config.acpEnv['DSH_AGENTARTS_BROWSER_NAME']).toBe('browser-wj-01')
+        expect(config.acpEnv['DSH_AGENTARTS_BROWSER_AUTH_TYPE']).toBe('API_KEY')
+        expect(config.acpEnv['DSH_AGENTARTS_BROWSER_API_KEY']).toBe('browser-key')
+        expect(config.acpEnv['HUAWEICLOUD_SDK_BROWSER_API_KEY']).toBe('browser-key-alias')
+        expect(config.acpEnv['AGENTARTS_SDK_PATH']).toBe('/opt/agentarts-sdk')
+        expect(config.acpEnv['DSH_AGENTARTS_GATEWAY_ENABLED']).toBeUndefined()
+        expect(config.acpEnv['UNRELATED_SECRET']).toBeUndefined()
+    })
 })
