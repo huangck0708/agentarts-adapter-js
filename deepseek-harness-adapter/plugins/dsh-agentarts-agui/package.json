@@ -1,0 +1,44 @@
+{
+  "name": "@agentarts/dsh-agentarts-agui",
+  "private": true,
+  "version": "0.1.0",
+  "description": "AgentArts AG-UI protocol bundle for DeepSeek Harness",
+  "type": "module",
+  "license": "Apache-2.0",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": "0.2.2-rc.3"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@huaweicloud/agentarts-protocol-agui": "0.0.9"
+  },
+  "peerDependencies": {
+    "@huaweicloud/agentarts-sdk": "0.0.9"
+  },
+  "devDependencies": {
+    "@agentarts/harness-dsh-shared": "workspace:*",
+    "@huaweicloud/agentarts-sdk": "0.0.9",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.6.0"
+  }
+}

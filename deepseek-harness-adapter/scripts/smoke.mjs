@@ -5,12 +5,16 @@ import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { materializeHostedProfile } from '../adapter/dist/hosted-profile.js'
 
 const local = path => fileURLToPath(new URL(path, import.meta.url))
+const [mode, dshBin, ...rest] = process.argv.slice(2)
+assert.ok(mode === undefined || (mode === '--hosted-profile' && dshBin && !rest.length),
+    'Usage: node scripts/smoke.mjs [--hosted-profile /path/to/dsh/lib/bin.js]')
 async function port() {
     const server = createServer().listen(0, '127.0.0.1')
     await once(server, 'listening')
@@ -19,15 +23,18 @@ async function port() {
     return value
 }
 const dir = await mkdtemp(join(tmpdir(), 'agentarts-smoke-'))
-const main = await port(), a2a = await port()
+const main = await port(), a2a = dshBin ? main : await port()
 const base = 'http://127.0.0.1:' + main, rpc = 'http://127.0.0.1:' + a2a
 const token = randomUUID()
 const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json' }
 const post = (url, body, extra = {}) => fetch(url, { method: 'POST', headers: { ...headers, ...extra },
     body: JSON.stringify(body), signal: AbortSignal.timeout(15000) })
-const child = spawn(process.execPath, [local('../adapter/dist/main.js')], {
+if (dshBin) materializeHostedProfile(dir)
+const args = dshBin ? [resolve(dshBin), '--profile', 'agentarts'] : [local('../adapter/dist/main.js')]
+const child = spawn(process.execPath, args, {
     cwd: dir, env: { ...process.env, AGENT_RUNTIME_TYPE: 'DSH', AGENT_SERVER_HOST: '127.0.0.1',
-        AGENTRUN_MAX_CONCURRENCY: '2', AGENT_SERVER_PORT: String(main), A2A_PORT: String(a2a), DSH_AGENT_CWD: dir,
+        AGENTRUN_MAX_CONCURRENCY: '2', AGENT_SERVER_PORT: String(main), A2A_PORT: dshBin ? '' : String(a2a), DSH_AGENT_CWD: dir,
+        ...(dshBin ? { DSH_HOME: dir } : {}),
         AGENTARTS_PROTOCOL_TOKEN: token, AGENTARTS_PROTOCOL_PUBLIC_ORIGIN: rpc,
         AGENTARTS_PROTOCOL_STORAGE_DIR: dir, AGENTARTS_EVENT_STORAGE_DIR: dir,
         DSH_ACP_COMMAND: process.execPath, DSH_ACP_ARGS: JSON.stringify(local('../runtime/test/fixtures/fake-acp.mjs').replaceAll('\\', '/')),
@@ -39,10 +46,11 @@ const exited = once(child, 'exit')
 let ws
 try {
     const deadline = Date.now() + 25000
+    let lastPing
     for (;;) {
-        const ping = await fetch(base + '/ping').then(r => r.json()).catch(() => null)
-        if (ping?.status === 'Healthy') break
-        if (Date.now() >= deadline || child.exitCode !== null) throw new Error('Readiness failed: ' + logs)
+        lastPing = await fetch(base + '/ping').then(r => r.json()).catch(error => String(error.cause ?? error))
+        if (lastPing?.status === 'Healthy') break
+        if (Date.now() >= deadline || child.exitCode !== null) throw new Error(`Readiness failed (${JSON.stringify(lastPing)}): ${logs}`)
         await sleep(100)
     }
     const idHeader = 'x-hw-agentarts-session-id'
@@ -82,6 +90,7 @@ try {
     ws.close()
     const card = await fetch(rpc + '/.well-known/agent-card.json', { headers })
     assert.equal(card.status, 200)
+    assert.deepEqual((await card.json()).supportedInterfaces.map(entry => entry.url), [rpc + '/a2a', rpc + '/a2a/rest'])
     const response = await post(rpc + '/a2a', { jsonrpc: '2.0', id: 1, method: 'SendMessage',
         params: { message: { messageId: 'm1', role: 'ROLE_USER', parts: [{ text: 'hi' }] },
             configuration: { returnImmediately: false } } }, { 'a2a-version': '1.0' })
@@ -97,6 +106,7 @@ try {
         configuration: { returnImmediately: true } })
     const taskId = pending.task?.id ?? pending.id
     assert.ok(taskId)
+    if (dshBin) assert.equal((await fetch(rpc + '/a2a/rest/tasks/' + taskId, { headers: { ...headers, 'a2a-version': '1.0' } })).status, 200)
     const subscriber = new AbortController()
     const subscription = await fetch(rpc + '/a2a', { method: 'POST',
         headers: { ...headers, 'a2a-version': '1.0', accept: 'text/event-stream' },

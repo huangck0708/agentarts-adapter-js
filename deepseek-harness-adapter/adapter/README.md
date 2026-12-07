@@ -57,6 +57,19 @@ const response = await fetch('http://127.0.0.1:18092/invocations', {
 
 A2A 的会话使用认证身份与 contextId 定位。断开订阅后可查询或重新订阅任务，显式 CancelTask 会取消执行。AG-UI 使用认证身份与 threadId 定位会话，支持文本、工具调用和工具结果，断连会取消运行。两个入口目前接收文本输入。ACP 工具授权走 DSH permission 策略或回调。
 
+### 通过 DSH profile 独立加载协议插件
+
+`agentarts` profile 由 DSH 启动 HTTP 宿主。`@agentarts/dsh-agentarts-a2a` 和 `@agentarts/dsh-agentarts-agui` 是各自独立的 bundle，共享宿主的监听端口、runner、鉴权和存储。HTTP 宿主继续通过已准备的 `acp` profile 启动 agent 子进程。协议插件使用 AgentArts SDK 和对应协议包的 `0.0.9` 版本，通过 `mountA2aHttp()` 和 `registerProtocol()` 分别挂载和注销路由。
+
+```sh
+# 使用同一个 DSH_HOME，并按上文设置 AGENTARTS_PROTOCOL_TOKEN。
+agentarts-adapter prepare-profile
+agentarts-adapter prepare-hosted-profile
+dsh --profile agentarts
+```
+
+在 `$DSH_HOME/profiles/agentarts/cordis.patch.yml` 添加 `id: dsh-agentarts-a2a` 或 `id: dsh-agentarts-agui` 的覆盖项并设置 `disabled: true`，即可单独关闭对应协议。再次执行 `prepare-hosted-profile` 会保留现有配置。两套协议的路径均使用 `AGENT_SERVER_PORT`，A2A Agent Card 的默认地址也使用该端口。协议条目的 `config.maxRequests` 可设置各自的 HTTP 请求额度，两者继续共享 `AGENTRUN_MAX_CONCURRENCY`。
+
 ## 平台重试和配置
 
 HTTP 或 WS 携带 `eventId` 时，adapter 对同一 sessionId 和 eventId 做原子认领。成功结果和不可重试失败会重放终态。已结算的 502、503、504（包括 runner 的结果 Promise 拒绝）只允许更高的 `attempt` 重新认领，同一次和更早的 attempt 重放已有终态。在途请求或崩溃后结果不确定的事件返回 `event_pending`，相同键对应不同输入返回 `event_conflict`。HTTP 使用 409。上层只应在可接受重做轮次时增加 attempt。设置 `AGENTARTS_EVENT_STORAGE_DIR` 将记录保存在持久化目录，默认 .agentarts-events。单一进程独占目录，存储保留周期需要覆盖平台的重试窗口。
@@ -73,6 +86,8 @@ HTTP 或 WS 携带 `eventId` 时，adapter 对同一 sessionId 和 eventId 做�
 pnpm test
 node scripts/smoke.mjs
 node scripts/smoke-acp.mjs /path/to/@deepseek-ai/dsh/lib/bin.js
+# 安装含协议挂载与注销 API 的 SDK 后，验证 DSH profile 同端口接入。
+node scripts/smoke.mjs --hosted-profile /path/to/@deepseek-ai/dsh/lib/bin.js
 ```
 
 第一条烟测启动编译产物和模拟 ACP 子进程，经真实 HTTP/WS 验证 SDK 端点、重试和取消。第二条使用真实 DSH CLI、随包插件和回环模型服务，验证握手、模型选择、token、system prompt 注入及会话复用。

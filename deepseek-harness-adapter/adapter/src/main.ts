@@ -5,8 +5,6 @@ import { normalizeRequest } from './request.js'
 import { buildLaunchSpec } from './launch-spec.js'
 import { createInvocationHandler } from './handlers/invocations.js'
 import { createWsHandler } from './handlers/ws.js'
-import { registerProtocolFaces } from './handlers/register.js'
-import { TaskRegistry } from './handlers/a2a.js'
 import { startHostedHarness } from './app.js'
 export { createHarnessApp, startHostedHarness } from './app.js'
 export type { HarnessRunner, HarnessTurn, HarnessRequest, HarnessEvent, HarnessResult } from './runner.js'
@@ -27,7 +25,6 @@ export function createApp(scheduler: Scheduler, maxConcurrency?: number): AgentA
     const app = new AgentArtsRuntimeApp({ maxConcurrency: limit })
     app.entrypoint(createInvocationHandler(scheduler))
     app.websocket(createWsHandler(scheduler, app, normalizeRequest))
-    registerProtocolFaces(app, scheduler, new TaskRegistry())
     return app
 }
 

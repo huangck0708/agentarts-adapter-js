@@ -19,7 +19,7 @@
 | 包 | 目录 | 职责 | 与 runtime 的关系 |
 | --- | --- | --- | --- |
 | `@agentarts/harness-dsh-shared` | `shared/` | 跨 harness 的公共契约：NDJSON `Frame` 类型、`LaunchSpec`、`RoundRequest`、env 变量名 | runtime **不依赖** shared |
-| `@agentarts/harness-dsh-adapter` | `adapter/` | 容器主进程：`Scheduler` + 每轮子进程 + `/invocations`、`/ws`、A2A、AG-UI 协议面 | 依赖 runtime（`workspace:*`），在 `adapter/src/main.ts:37` 按 `AGENT_RUNTIME_TYPE` 分叉 |
+| `@agentarts/harness-dsh-adapter` | `adapter/` | HTTP 宿主，提供 `/ping`、`/invocations`、`/ws`，并组装 A2A 和 AG-UI 插件 | 依赖 runtime（`workspace:*`），由启动入口按 `AGENT_RUNTIME_TYPE` 选择 ACP 或 Headless |
 | `@agentarts/harness-dsh-runtime` | `runtime/`（本文档） | ACP 直连运行时：单子进程、多会话复用、SSE/JSON `/invocations`、权限反请求、系统提示词、Gateway MCP | 本文档主体 |
 | 插件 | `plugins/` | 独立 DSH 插件（如 `dsh-agentarts-memory`） | 与 runtime 无编译期耦合；runtime 只挂载 `runtime/plugins` 下的自有插件 |
 

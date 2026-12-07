@@ -5,7 +5,8 @@ import { dirname, join, relative, sep } from 'node:path'
 const output = join(dist, 'npm')
 mkdirSync(output, { recursive: true })
 const staging = mkdtempSync(join(output, 'staging-'))
-const components = ['adapter', 'runtime', 'shared']
+const protocolPlugins = ['plugins/dsh-agentarts-a2a', 'plugins/dsh-agentarts-agui']
+const components = ['adapter', 'runtime', 'shared', ...protocolPlugins]
 const manifests = components.map(component => readJson(join(workspace, component, 'package.json')))
 const internalEntries = new Map(manifests.map((manifest, index) => [
     manifest.name, join(staging, components[index], manifest.main),
@@ -21,7 +22,7 @@ function copyBuild(source, target) {
         const sourceFile = join(file.parentPath, file.name)
         const targetFile = join(staging, target, relative(join(workspace, source), sourceFile))
         const contents = readFileSync(sourceFile, 'utf8')
-            .replace(/(['"])(@agentarts\/harness-dsh-[\w-]+)\1/g, (specifier, quote, name) => {
+            .replace(/(['"])(@agentarts\/(?:harness-dsh-[\w-]+|dsh-agentarts-(?:a2a|agui)))\1/g, (specifier, quote, name) => {
                 const entry = internalEntries.get(name)
                 assert.ok(entry, `Unknown workspace import ${specifier} in ${sourceFile}`)
                 const path = relative(dirname(targetFile), entry).split(sep).join('/')
@@ -49,6 +50,9 @@ try {
     writeFileSync(join(staging, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
 
     for (const component of components) copyBuild(`${component}/dist`, `${component}/dist`)
+    for (const plugin of protocolPlugins) {
+        for (const file of ['package.json', 'cordis.patch.yml', 'README.md']) copy(`${plugin}/${file}`)
+    }
     copyBuild('dist/tools', 'tools')
     copy('npm/bin', 'bin')
     chmodSync(join(staging, manifest.bin['agentarts-adapter']), 0o755)
