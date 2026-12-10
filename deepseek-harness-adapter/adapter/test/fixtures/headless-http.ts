@@ -1,7 +1,7 @@
 import { JsonResponse, type RequestContext } from '@huaweicloud/agentarts-sdk/sdk/runtime'
-import type { Scheduler } from '../scheduler/index.js'
-import { normalizeRequest } from '../request.js'
-import { SESSION_HEADER } from '../types.js'
+import type { Scheduler } from '../../src/scheduler/index.js'
+import { normalizeRequest } from '../../src/request.js'
+import { SESSION_HEADER } from '../../src/types.js'
 
 /**
  * /invocations 处理器。只要 final 帧；

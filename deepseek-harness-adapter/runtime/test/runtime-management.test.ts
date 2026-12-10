@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AcpClient } from '../src/acp-client.js'
 import { AcpRuntime } from '../src/runtime.js'
 import { loadConfig } from '../src/config.js'
+import { TurnControlClient } from '../src/turn-control.js'
 import type { RuntimeConfig } from '../src/types.js'
 
 const fixture = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url))
@@ -64,6 +65,39 @@ describe('ACP runtime management actions', () => {
             expect(await runtime.closeSession('closing')).toBe(false)
             expect(runtime.sessionsCount).toBe(0)
         } finally {
+            await runtime.dispose()
+        }
+    })
+
+    it('closes a session during control preparation without dispatching an ACP prompt', async () => {
+        const runtime = new AcpRuntime(config(), true)
+        const preparing = Promise.withResolvers<{ signal: AbortSignal; session: string; run: string }>()
+        const resume = Promise.withResolvers<void>()
+        const prompt = vi.spyOn(AcpClient.prototype, 'prompt')
+        const control = vi.spyOn(TurnControlClient.prototype, 'request').mockImplementation(
+            async (command, session, run, signal) => {
+                if (command === 'prepare') {
+                    preparing.resolve({ signal: signal!, session, run })
+                    await resume.promise
+                }
+                return { ok: true }
+            },
+        )
+        try {
+            const turn = runtime.runTurn({ sessionId: 'closing', prompt: 'hi' }, undefined, { turnControl: true })
+            const cancelled = expect(turn).rejects.toMatchObject({ code: 'cancelled' })
+            const { signal, session, run } = await preparing.promise
+            expect(await runtime.closeSession('closing')).toBe(true)
+            expect(signal.aborted).toBe(true)
+            resume.resolve()
+            await cancelled
+            expect(control).toHaveBeenCalledWith('release', session, run)
+            expect(prompt).not.toHaveBeenCalled()
+            expect(runtime.sessionsCount).toBe(0)
+        } finally {
+            resume.resolve()
+            control.mockRestore()
+            prompt.mockRestore()
             await runtime.dispose()
         }
     })
@@ -126,6 +160,43 @@ describe('ACP runtime management actions', () => {
 })
 
 describe('session resume', () => {
+    it('does not replace a persisted binding if the ACP session is no longer available', async () => {
+        const settings = config()
+        const runtime = new AcpRuntime(settings)
+        const created = vi.spyOn(AcpClient.prototype, 'newSession')
+        const store = {
+            get: vi.fn(async () => ({ acpSessionId: 'missing-persisted-session', cwd: settings.workspaceCwd })),
+            bind: vi.fn(async () => {}),
+        }
+        try {
+            await expect(runtime.runTurn({ sessionId: 'managed-session', prompt: 'hi' }, undefined, { sessionStore: store }))
+                .rejects.toMatchObject({ code: 'session_not_found' })
+            expect(created).not.toHaveBeenCalled()
+            expect(store.bind).not.toHaveBeenCalled()
+        } finally {
+            created.mockRestore()
+            await runtime.dispose()
+        }
+    })
+
+    it('closes an unbound ACP session if saving its association fails', async () => {
+        const runtime = new AcpRuntime(config())
+        const close = vi.spyOn(AcpClient.prototype, 'closeSession')
+        const store = {
+            get: vi.fn(async () => undefined),
+            bind: vi.fn(async () => { throw new Error('session storage failure') }),
+        }
+        try {
+            await expect(runtime.runTurn({ sessionId: 'managed-session', prompt: 'hi' }, undefined, { sessionStore: store }))
+                .rejects.toThrow('session storage failure')
+            expect(close).toHaveBeenCalledWith('fake-1')
+            expect(runtime.sessionsCount).toBe(0)
+        } finally {
+            close.mockRestore()
+            await runtime.dispose()
+        }
+    })
+
     it('reattaches the requested persisted session without creating a new one', async () => {
         const runtime = new AcpRuntime(config())
         const created = vi.spyOn(AcpClient.prototype, 'newSession')

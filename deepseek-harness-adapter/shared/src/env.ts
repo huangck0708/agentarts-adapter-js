@@ -14,9 +14,6 @@ export const AGENT_METADATA_ALIAS_ENV = 'AGENT_METADATA';
 /** Operational keys and invocation data that are outside the agent_metadata configuration object. */
 export const ADAPTER_ENV = {
   configFile: 'AGENTRUN_CONFIG_FILE',
-  dshCommand: 'AGENTRUN_DSH_COMMAND',
-  dshArgs: 'AGENTRUN_DSH_ARGS',
-  dshPatches: 'AGENTRUN_DSH_PATCHES',
   dshCwd: 'AGENTRUN_DSH_CWD',
   dshTimeoutMs: 'AGENTRUN_DSH_TIMEOUT_MS',
   sessionId: 'AGENTRUN_DSH_SESSION_ID',

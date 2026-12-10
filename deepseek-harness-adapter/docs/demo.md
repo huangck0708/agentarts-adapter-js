@@ -76,4 +76,4 @@ node -e "fetch('http://127.0.0.1:18092/invocations',{method:'POST',headers:{'con
 - **中文变 `?`**：PowerShell 的 GBK 编码问题，改用 Node 的 `fetch` 发请求。
 - **插件 `Cannot find package`**：acp profile 未生成或 vendor 未装上，回到第 3 步。
 
-其余集成细节（架构、env 映射表、时序图、与 headless 的差异）见 [ACP-INTEGRATION.md](ACP-INTEGRATION.md)。
+架构、环境变量映射和调用时序见 [ACP 集成说明](ACP-INTEGRATION.md)。

@@ -100,4 +100,4 @@ pnpm --filter @agentarts/dsh-skill-obs test
 
 ## 与 Adapter 的关系
 
-插件在 DSH 进程内运行，读取 DSH 子进程环境。Adapter 的 ACP 与官方 Headless 路径都会把 `skills`、`skills_config`、`user_bucket` 保留在子进程 `agent_metadata` 中；独立环境变量也可通过白名单注入。生产环境由 AgentArts 元数据服务或部署环境提供 OBS 凭证。
+插件在 DSH 进程内运行，读取 DSH 子进程环境。Adapter 把 `skills`、`skills_config` 和 `user_bucket` 保留在 ACP 子进程的 `agent_metadata` 中。独立环境变量也可通过白名单注入。生产环境由 AgentArts 元数据服务或部署环境提供 OBS 凭证。

@@ -1,5 +1,7 @@
 import type { PermissionConfig } from './types.js'
 
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
 export interface PermissionOption {
     optionId: string
     name?: string
@@ -16,7 +18,7 @@ export interface PermissionRequest {
 export interface PermissionDecision {
     decision: 'allow' | 'reject' | 'cancel'
     optionId: string | null
-    source: 'policy' | 'callback' | 'fallback' | 'aborted'
+    source: 'policy' | 'callback' | 'interactive' | 'fallback' | 'aborted'
     elapsedMs: number
     error?: string
 }
@@ -129,4 +131,46 @@ export function permissionOutcome(decision: PermissionDecision): unknown {
         return { outcome: { outcome: 'cancelled' } }
     }
     return { outcome: { outcome: 'selected', optionId: decision.optionId } }
+}
+
+/** Pending ACP permission requests belong to one running turn. */
+export class InteractivePermissions {
+    private readonly pending = new Map<string, (optionId: string | null) => boolean>()
+
+    wait(request: PermissionRequest, expiresAt: number, signal: AbortSignal): Promise<PermissionDecision> {
+        const started = Date.now()
+        return new Promise(resolve => {
+            const finish = (decision: PermissionDecision['decision'], optionId: string | null, source: PermissionDecision['source']) => {
+                this.pending.delete(request.requestId)
+                clearTimeout(timer)
+                signal.removeEventListener('abort', abort)
+                resolve({ decision, optionId, source, elapsedMs: Date.now() - started })
+            }
+            const abort = () => finish('cancel', null, 'aborted')
+            const timer = setTimeout(() => finish('cancel', null, 'fallback'), Math.min(
+                MAX_TIMER_DELAY_MS, Math.max(0, expiresAt - started),
+            ))
+            this.pending.set(request.requestId, optionId => {
+                if (Date.now() >= expiresAt) {
+                    finish('cancel', null, 'fallback')
+                    return false
+                }
+                if (optionId === null) {
+                    finish('cancel', null, 'interactive')
+                    return true
+                }
+                const option = request.options.find(candidate => candidate.optionId === optionId)
+                const kind = typeof option?.kind === 'string' ? option.kind.toLowerCase() : ''
+                if (!/^(allow|reject)(?:_once|_always)?$/.test(kind)) return false
+                finish(kind.startsWith('allow') ? 'allow' : 'reject', optionId, 'interactive')
+                return true
+            })
+            signal.addEventListener('abort', abort, { once: true })
+            if (signal.aborted) abort()
+        })
+    }
+
+    answer(requestId: string, optionId: string | null): boolean {
+        return this.pending.get(requestId)?.(optionId) ?? false
+    }
 }

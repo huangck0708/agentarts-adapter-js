@@ -44,14 +44,10 @@ export interface MemorySettings {
   readonly strategyId?: string;
 }
 
-/** DSH executable resolution, separate from agent_metadata so images can use their own launcher. */
+/** DSH workspace and profile settings, separate from agent_metadata. */
 export interface DshSettings {
-  readonly command: string;
-  readonly args: readonly string[];
-  readonly patches: readonly string[];
   readonly cwd: string;
   readonly dshHome: string;
-  readonly profile: string;
   readonly timeoutMs: number;
 }
 
@@ -67,7 +63,7 @@ export interface AdapterConfig {
   readonly dsh: DshSettings;
 }
 
-/** One platform invocation. A fresh official headless run may omit sessionId. */
+/** One invocation envelope input. */
 export interface InvocationRequest {
   readonly prompt: string;
   readonly sessionId?: string;
@@ -147,9 +143,6 @@ export interface ConfigArgvOverrides {
   readonly configFile?: string;
   readonly metadata?: string;
   readonly set?: readonly string[];
-  readonly dshCommand?: string;
-  readonly dshArgs?: readonly string[];
-  readonly dshPatches?: readonly string[];
   readonly dshCwd?: string;
   readonly dshHome?: string;
   readonly timeoutMs?: number;

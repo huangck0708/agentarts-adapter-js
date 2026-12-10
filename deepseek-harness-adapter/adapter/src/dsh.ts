@@ -1,18 +1,47 @@
-import { AgentArtsRuntimeContext, JsonResponse, type RequestContext } from '@huaweicloud/agentarts-sdk/sdk/runtime'
-import { AcpRuntime, handleAction, normalizePayload, project, RuntimeError, toRuntimeError } from '@agentarts/harness-dsh-runtime'
+import { realpath, stat } from 'node:fs/promises'
+import { isAbsolute, join, relative, sep } from 'node:path'
+import { AgentArtsRuntimeContext, FileProtocolStorage, type ExecutionPrincipal } from '@huaweicloud/agentarts-sdk/sdk/runtime'
+import { AcpRuntime, normalizePayload, project, RuntimeError, toRuntimeError } from '@agentarts/harness-dsh-runtime'
 import type { HostedDshConfig } from './acp-config.js'
 import { waitForCredentialSetup } from './credential.js'
+import { ManagedChatSessions, managedChatSessionKey } from './managed-chat-sessions.js'
 import type { HarnessRequest, HarnessRunner } from './runner.js'
+
+interface ManagedChatTurn {
+    principal: ExecutionPrincipal
+    sessionId: string
+    requestId: string
+    query: string
+    skills?: readonly string[]
+    /** Requested project directory, resolved within the configured workspace. */
+    cwd?: string
+}
+
+async function resolveProjectDir(root: string, requested: string): Promise<string> {
+    const [workspace, candidate] = await Promise.all([realpath(root), realpath(requested)]).catch(() => {
+        throw new RuntimeError('Workspace or project directory does not exist', { code: 'INVALID_PROJECT_DIR', statusCode: 400 })
+    })
+    const fromRoot = relative(workspace, candidate)
+    if (fromRoot === '..' || fromRoot.startsWith('..' + sep) || isAbsolute(fromRoot)) {
+        throw new RuntimeError('Project directory is outside the configured workspace', { code: 'INVALID_PROJECT_DIR', statusCode: 400 })
+    }
+    const info = await stat(candidate).catch(() => undefined)
+    if (!info?.isDirectory()) {
+        throw new RuntimeError('Project path must be a directory', { code: 'INVALID_PROJECT_DIR', statusCode: 400 })
+    }
+    return candidate
+}
 
 export class DshRunner implements HarnessRunner {
     readonly runtime: AcpRuntime
     private prepareCredentials: HostedDshConfig['prepareCredentials']
     private credentialSetup?: Promise<void>
+    private managedSessions?: ManagedChatSessions
     private readonly shutdown = new AbortController()
 
     constructor({ prepareCredentials, ...config }: HostedDshConfig) {
         this.prepareCredentials = prepareCredentials
-        this.runtime = new AcpRuntime(config)
+        this.runtime = new AcpRuntime(config, true)
     }
 
     async start() {
@@ -25,16 +54,6 @@ export class DshRunner implements HarnessRunner {
     dispose() {
         this.shutdown.abort(new RuntimeError('runtime is shutting down', { code: 'shutting_down', statusCode: 503 }))
         return this.runtime.dispose()
-    }
-
-    async manage(action: string, body: Record<string, unknown>, context?: RequestContext) {
-        // Listing starts the ACP child. Its launch environment must already contain the resolved keys.
-        if (this.prepareCredentials && ['list', 'list_sessions', 'sessions'].includes(action)) {
-            return new JsonResponse({ statusCode: 503, content: { error: {
-                code: 'credentials_pending', message: 'Run a turn with a workload access token before listing sessions',
-            } } })
-        }
-        return handleAction(this.runtime, action, body, context)
     }
 
     async runTurn(request: HarnessRequest, signal?: AbortSignal) {
@@ -55,6 +74,30 @@ export class DshRunner implements HarnessRunner {
                 }
             })(),
         }
+    }
+
+    /** Start one Managed Chat execution. The signal is owned by the execution, not the SSE response. */
+    async runManagedTurn(request: ManagedChatTurn, signal: AbortSignal) {
+        const workspace = this.runtime.config.workspaceCwd
+        const cwd = request.cwd === undefined ? undefined : await resolveProjectDir(workspace, request.cwd)
+        await this.ensureCredentials(signal)
+        const key = managedChatSessionKey(request.principal, request.sessionId)
+        return this.runtime.runTurn({ sessionId: key, prompt: request.query, cwd },
+            signal, { requestId: request.requestId, sessionStore: this.getManagedSessions(),
+                resolveCwd: async directory => directory === cwd ? cwd : resolveProjectDir(workspace, directory),
+                committedTextOnly: true,
+                interactivePermissions: true, turnControl: true, skills: request.skills })
+            .catch(error => { throw toRuntimeError(error) })
+    }
+
+    getManagedSession(principal: ExecutionPrincipal, sessionId: string) {
+        return this.getManagedSessions().get(managedChatSessionKey(principal, sessionId))
+    }
+
+    private getManagedSessions() {
+        return this.managedSessions ??= new ManagedChatSessions(new FileProtocolStorage(
+            join(this.runtime.config.acpEnv.AGENTRUN_DIR ?? '.', '.agentarts-managed-chat'),
+        ))
     }
 
     private async ensureCredentials(signal?: AbortSignal): Promise<void> {

@@ -297,29 +297,28 @@ export class AcpClient {
         const method = typeof message.method === 'string' ? message.method : null
         const id = typeof message.id === 'number' ? message.id : null
 
-        if (method !== null && id !== null) {
+        const reverseId = typeof message.id === 'string' ? message.id : id
+        if (method !== null && reverseId !== null) {
             // Reverse request from the agent to this client.
+            const child = this.child
+            if (child === null) return
             const handler = this.requests.get(method)
+            let reply: JsonObject
             if (handler === undefined) {
-                this.write({
-                    jsonrpc: '2.0',
-                    id,
-                    error: { code: -32601, message: `Method not found: ${method}` },
-                })
-                return
-            }
-            try {
-                const result = await handler(message.params)
-                this.write({ jsonrpc: '2.0', id, result: result ?? null })
-            } catch (error) {
-                this.write({
-                    jsonrpc: '2.0',
-                    id,
-                    error: {
+                reply = { error: { code: -32601, message: `Method not found: ${method}` } }
+            } else {
+                try {
+                    reply = { result: (await handler(message.params)) ?? null }
+                } catch (error) {
+                    reply = { error: {
                         code: -32603,
                         message: error instanceof Error ? error.message : String(error),
-                    },
-                })
+                    } }
+                }
+            }
+            // An interactive decision can settle after the child closes or is replaced.
+            if (this.child === child && this.running && child.stdin.writable) {
+                this.write({ jsonrpc: '2.0', id: reverseId, ...reply })
             }
             return
         }

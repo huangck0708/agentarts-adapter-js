@@ -248,15 +248,6 @@ function normalizeMemory(metadata: UnknownRecord): MemorySettings | undefined {
   };
 }
 
-function parseStringArray(value: string | undefined, key: string): readonly string[] {
-  if (!value) return [];
-  const parsed: unknown = parse(value, { logLevel: 'silent' });
-  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
-    throw new Error(`${key}: expected a JSON/YAML array of strings`);
-  }
-  return parsed as string[];
-}
-
 function timeoutFromEnv(value: string | undefined): number | undefined {
   if (value === undefined || value === '') return undefined;
   const parsed = Number(value);
@@ -341,14 +332,8 @@ export function loadAdapterConfig(options: LoadConfigOptions = {}): AdapterConfi
     mcps: normalizeMcpGateway(metadata),
     memory: normalizeMemory(metadata),
     dsh: {
-      command: argv.dshCommand ?? env[ADAPTER_ENV.dshCommand] ?? 'dsh',
-      args: argv.dshArgs ?? parseStringArray(env[ADAPTER_ENV.dshArgs], ADAPTER_ENV.dshArgs),
-      patches: (
-        argv.dshPatches ?? parseStringArray(env[ADAPTER_ENV.dshPatches], ADAPTER_ENV.dshPatches)
-      ).map((path) => absoluteFrom(cwd, path)),
       cwd: dshCwd,
       dshHome,
-      profile: env.AGENT_RUNTIME_TYPE === 'DSH_HEADLESS' && performance.length > 0 ? 'headless' : 'acp',
       performance,
       timeoutMs,
     },
@@ -532,6 +517,6 @@ export function configDiagnostics(config: AdapterConfig): UnknownRecord {
                 ? '<from credential provider or env>'
                 : '<redacted>',
           },
-    dsh: { ...config.dsh, args: [...config.dsh.args] },
+    dsh: { ...config.dsh },
   };
 }

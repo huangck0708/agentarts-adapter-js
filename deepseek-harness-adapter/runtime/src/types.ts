@@ -47,8 +47,6 @@ export interface SystemPromptConfig {
     mode?: 'append' | 'replace' | 'replace-all'
 }
 
-export type AgentRuntimeType = 'DSH' | 'DSH_HEADLESS' | 'PI' | 'CODEX'
-
 export interface RuntimeConfig {
     acpCommand: string
     acpArgs: string[]
@@ -72,7 +70,6 @@ export interface RuntimeConfig {
     host: string | null
     port: number
     logLevel: string
-    agentRuntimeType: AgentRuntimeType
 }
 
 export interface TurnRequest {
@@ -126,11 +123,16 @@ export type RuntimeEvent =
           mcpServers: Array<Record<string, unknown>>
       }
     | { type: 'run_started'; runId: string; requestId: string; sessionId: string; acpSessionId: string }
+    | { type: 'invocation_paused' }
+    | { type: 'model_usage'; model: string; usage: ModelUsage; latency?: number; firstToken?: number; resultType: 'answer' | 'interrupt' }
+    | { type: 'managed_question'; id: string; source: 'confirm_interrupt' | 'ask_user_interrupt'; questions: ManagedQuestion[] }
     | { type: 'text_start'; channel: TextChannel; messageId: string; token: boolean }
     | {
           type: 'text_delta'
           channel: TextChannel
           delta: string
+          /** Position in the committed text for consumers that suppress previews. */
+          offset?: number
           attemptId?: string
           revision?: number
           messageId: string
@@ -176,8 +178,53 @@ export interface TurnResult {
     error: { code: string; message: string; statusCode?: number; data?: unknown } | null
 }
 
+export interface TurnOptions {
+    /** Wait for explicit answers to ACP tool permission requests for this turn. */
+    interactivePermissions?: boolean
+    turnControl?: boolean
+    skills?: readonly string[]
+    requestId?: string
+    sessionStore?: SessionStore
+    /** Apply the transport's workspace rules to requested and bound directories. */
+    resolveCwd?: (cwd: string) => Promise<string>
+    /** Suppress retractable text previews while still emitting committed ACP chunks. */
+    committedTextOnly?: boolean
+}
+
+export type SessionBinding = Pick<SessionEntry, 'acpSessionId' | 'cwd'>
+
+/** Keys are internal, scoped session keys derived by the calling transport. */
+export interface SessionStore {
+    get(sessionId: string): Promise<SessionBinding | undefined>
+    bind(sessionId: string, binding: SessionBinding): Promise<void>
+}
+
 export interface TurnHandle {
     events: AsyncIterable<RuntimeEvent>
     result: Promise<TurnResult>
     cancel(): void
+    interrupt?(intent: TurnInterruptIntent, signal: AbortSignal): Promise<TurnInterruptResult>
+    answerQuestion?(id: string, answers: ManagedQuestionAnswer[], signal: AbortSignal): Promise<boolean>
+    /** Accept one advertised ACP option, or null to cancel the permission request. */
+    answerPermission(requestId: string, optionId: string | null): boolean
+}
+
+export type TurnInterruptIntent = 'cancel' | 'supplement' | 'pause' | 'resume'
+export type TurnInterruptResult = { ok: true } | { ok: false; message: string; code?: string }
+export interface ManagedQuestion {
+    question: string
+    header?: string
+    multi_select?: boolean
+    options?: Array<{ label: string; description?: string }>
+}
+export interface ManagedQuestionAnswer {
+    selected_options: string[]
+    custom_input?: string
+}
+export interface ModelUsage {
+    inputTokens: number
+    outputTokens: number
+    cacheReadTokens?: number
+    cacheWriteTokens?: number
+    reasoningTokens?: number
 }

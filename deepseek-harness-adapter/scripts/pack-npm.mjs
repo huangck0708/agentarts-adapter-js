@@ -50,8 +50,11 @@ try {
     writeFileSync(join(staging, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
 
     for (const component of components) copyBuild(`${component}/dist`, `${component}/dist`)
-    for (const plugin of protocolPlugins) {
-        for (const file of ['package.json', 'cordis.patch.yml', 'README.md']) copy(`${plugin}/${file}`)
+    for (const component of [...protocolPlugins, 'plugins/dsh-agentarts-turn-control']) {
+        const { files } = readJson(join(workspace, component, 'package.json'))
+        for (const file of ['package.json', ...files]) {
+            if (file !== 'dist') copy(`${component}/${file}`)
+        }
     }
     copyBuild('dist/tools', 'tools')
     copy('npm/bin', 'bin')

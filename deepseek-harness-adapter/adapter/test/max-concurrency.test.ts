@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import type { LaunchSpec } from '@agentarts/harness-dsh-shared'
-import { createApp, parseMaxConcurrency } from '../src/main.js'
+import { createApp, parseMaxConcurrency } from './headless-app.js'
 import { Scheduler } from '../src/scheduler/index.js'
 
 describe('parseMaxConcurrency', () => {

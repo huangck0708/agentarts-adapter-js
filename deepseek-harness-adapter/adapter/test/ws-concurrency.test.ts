@@ -3,7 +3,7 @@ import WebSocket from 'ws'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Scheduler } from '../src/scheduler/index.js'
 import type { RoundHandle } from '../src/scheduler/run.js'
-import { createApp } from '../src/main.js'
+import { createApp } from './headless-app.js'
 import { fakeSpec, listen } from './helpers.js'
 
 /** 满载拒绝帧（适配层定义的业务错误帧；SDK 不向不透明协议自动注入 JSON） */

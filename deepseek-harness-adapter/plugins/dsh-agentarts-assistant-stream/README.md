@@ -6,7 +6,7 @@
 
 ## 启用
 
-在 Adapter 中设置 `DSH_CLOUD_PERF=stream`，重新执行 `agentarts-adapter prepare-profile` 后启动。ACP profile 使用 `session/update` JSON-RPC 通知。设置 `AGENT_RUNTIME_TYPE=DSH_HEADLESS` 时，Headless profile 使用 NDJSON 的 `text_delta` 和 `attempt_reset`。ACP 下可用 `DSH_ACP_TOKEN_STREAM=0` 关闭预览。
+在 Adapter 中设置 `DSH_CLOUD_PERF=stream`，重新执行 `agentarts-adapter prepare-profile` 后启动。ACP profile 使用 `session/update` JSON-RPC 通知，可用 `DSH_ACP_TOKEN_STREAM=0` 关闭预览。
 
 在独立 DSH profile 中添加本 bundle 后，用 profile patch 显式启用对应传输格式。例如 Headless `--json` 使用以下配置：
 

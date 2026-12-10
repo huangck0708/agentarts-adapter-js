@@ -1,5 +1,7 @@
 # runtime 包架构说明（`@agentarts/harness-dsh-runtime`）
 
+> 本文记录 Managed Chat 改造前的 runtime 架构。当前托管入口与请求格式见 [ACP 集成说明](ACP-INTEGRATION.md) 和 [Managed Chat 对接指南](DSH-Adapter-Invocation-对接指南.md)。
+
 > **范围**：`runtime/` 目录（TypeScript 源码 `runtime/src`、DSH 插件 `runtime/plugins`、测试 `runtime/test`）。
 > **基线**：当前工作区代码（含未提交改动：`skills-dir.patch.yml`、`sessions-dir.patch.yml`、`src/metadata.ts` 与 `config.ts` 的托管配置改造）。
 > **验证**：`pnpm --filter @agentarts/harness-dsh-runtime test` → 10 个测试文件 / 74 个用例通过；`test:coverage` 行覆盖 84.06%（阈值 80%）。
@@ -10,50 +12,22 @@
 
 ## 1. 定位：runtime 在仓库中的位置
 
-仓库是 pnpm workspace（`pnpm-workspace.yaml`：`shared` / `adapter` / `runtime`），runtime 是**面向 DeepSeek Harness（DSH）的 ACP 运行时**：把「一次 AgentArts `/invocations` 调用」翻译成「ACP 协议上的一个 prompt 回合」，并复用一条长驻的 `dsh acp` 子进程。
+runtime 是面向 DeepSeek Harness（DSH）的 ACP 执行库。它把 Adapter 传入的轮次请求转换成 ACP `session/prompt`，并复用常驻的 `dsh acp` 子进程。
 
-它既可以作为库被 `adapter` 引用，也能独立启动（`node dist/main.js`），并且**不修改** `adapter` / `shared` / `plugins` 任何代码（`runtime/README.md` 明确约束）。
+当前托管服务由 Adapter 启动，runtime 作为 ACP 执行库被引用。
 
 ### 1.1 三个包的职责
 
 | 包 | 目录 | 职责 | 与 runtime 的关系 |
 | --- | --- | --- | --- |
 | `@agentarts/harness-dsh-shared` | `shared/` | 跨 harness 的公共契约：NDJSON `Frame` 类型、`LaunchSpec`、`RoundRequest`、env 变量名 | runtime **不依赖** shared |
-| `@agentarts/harness-dsh-adapter` | `adapter/` | HTTP 宿主，提供 `/ping`、`/invocations`、`/ws`，并组装 A2A 和 AG-UI 插件 | 依赖 runtime（`workspace:*`），由启动入口按 `AGENT_RUNTIME_TYPE` 选择 ACP 或 Headless |
-| `@agentarts/harness-dsh-runtime` | `runtime/`（本文档） | ACP 直连运行时：单子进程、多会话复用、SSE/JSON `/invocations`、权限反请求、系统提示词、Gateway MCP | 本文档主体 |
+| `@agentarts/harness-dsh-adapter` | `adapter/` | HTTP 宿主，提供 `/ping`、Managed Chat、WebSocket、A2A 和 AG-UI | 通过 workspace 依赖调用 ACP runtime |
+| `@agentarts/harness-dsh-runtime` | `runtime/`（本文档） | 驱动 ACP 子进程，管理会话、权限反请求、系统提示词和 Gateway MCP | 本文档主体 |
 | 插件 | `plugins/` | 独立 DSH 插件（如 `dsh-agentarts-memory`） | 与 runtime 无编译期耦合；runtime 只挂载 `runtime/plugins` 下的自有插件 |
 
-### 1.2 两条并存的执行链路
+### 1.2 托管执行链路
 
-```
-                       ┌─────────────────────────────────────────────┐
-  容器入口             │ adapter/src/main.ts                          │
-  node adapter/dist/…  │   config = loadConfig()  ← runtime 包        │
-                       │   AGENT_RUNTIME_TYPE === 'DSH' ?            │
-                       └───────────┬─────────────────────┬───────────┘
-                                   │ 是（默认）           │ 否（PI / CODEX）
-                                   ▼                     ▼
-        ┌──────────────────────────────────┐   ┌──────────────────────────────┐
-        │ 链路 A：runtime ACP 直连（默认）  │   │ 链路 B：Scheduler + Frame    │
-        │ createDshApp(config)             │   │ createDefaultApp(config)     │
-        │  → AgentArtsRuntimeApp           │   │  → Scheduler                 │
-        │  → AcpRuntime                    │   │  → 每轮 spawn dsh --profile  │
-        │  → 1 个长驻 dsh acp 子进程        │   │     agentrun -（一回合一进程）│
-        │  → ACP 事件直接投影为 SSE         │   │  → 子进程 stdout NDJSON Frame │
-        └──────────────────────────────────┘   └──────────────────────────────┘
-```
-
-链路 A 是本包；链路 B 是 adapter 的历史设计（`shared/src/frames.ts` 的 `Frame` 词汇表 + `adapter/src/scheduler/`）。两者输出契约不同（ACP `session/update` vs `Frame`），这也是后文风险清单中「双栈维护」的来源。
-
-### 1.3 设计取舍：长驻子进程 vs 每轮子进程
-
-| 维度 | 链路 A（runtime，本包） | 链路 B（adapter Scheduler） |
-| --- | --- | --- |
-| 进程模型 | 1 个 `dsh acp` 长驻，会话在其上多路复用 | 每回合 spawn 一个 `dsh --profile agentrun -` |
-| 首 token 时延 | 子进程与 DSH 会话已预热，仅 ACP 请求往返 | 每回合要付进程启动 + DSH 初始化 |
-| 会话状态 | 进程内 `Map` 持有，DSH 侧 JSONL 持久化 | 依赖 `--resume` / 环境变量传会话视图 |
-| 故障面 | 子进程崩溃会清空全部内存会话（`runtime.ts:255`） | 单回合失败只影响该进程 |
-| 隔离性 | 会话间共享一个 DSH 进程（按 sessionId 路由） | 回合间天然隔离 |
+`agentarts-adapter start` 启动 HTTP 宿主。宿主调用 `DshRunner`，由 `AcpRuntime` 在常驻的 `dsh acp` 子进程上复用多个会话。通过 `agentarts-adapter prepare-profile` 生成容器用的 `acp` profile。
 
 ---
 
@@ -455,7 +429,6 @@ export type * from './types.js'
 | `AGENT_SERVER_PORT` | `port` | 18092 | 仅正整数生效；兼容旧名 `PORT`（下个版本移除）|
 | `AGENT_SERVER_HOST` | `host` | `127.0.0.1` | 监听地址；兼容旧名 `AGENTARTS_BIND_IP`/`HOST`（下个版本移除）|
 | `AGENTRUN_MAX_CONCURRENCY` / `DSH_ACP_MAX_CONCURRENCY` | `maxConcurrency` | 15 | 由 SDK 执行，超限 503 |
-| `AGENT_RUNTIME_TYPE` | `agentRuntimeType` | `DSH` | `DSH` / `DSH_HEADLESS` / `PI` / `CODEX`，adapter 用它选择链路 A/B |
 | `DSH_ACP_LOG_LEVEL` | `logLevel` | `info` | **已解析但未被消费** |
 | `DSH_ENV_FILE` | — | `.env` | `.env` 文件路径 |
 | `agent_metadata` / `AGENT_METADATA` / `AGENT_METADATA_FILE` | — | — | 托管元数据：JSON 文本或文件路径。字段 `system_prompt`、`model_config{name,base_url,api_key,credential_provider_name}`、`mcp_gateway_config.endpoint`；非法 JSON/类型直接抛错；`allowed_tools` 经 `AGENTARTS_ALLOWED_TOOLS` 透传给 dsh-agentarts-tool-policy 插件强制执行 |
@@ -608,9 +581,9 @@ export type * from './types.js'
 
 ```bash
 pnpm install
-pnpm --filter @agentarts/harness-dsh-runtime build      # tsc -p tsconfig.json → dist/
+pnpm build                                            # 从 deepseek-harness-adapter 构建
 pnpm --filter @agentarts/harness-dsh-runtime test
-pnpm --filter @agentarts/harness-dsh-runtime start      # node dist/main.js
+node adapter/dist/main.js                             # 启动托管服务
 ```
 
 - `tsconfig.json` 继承 `../tsconfig.base.json`：ES2023 / NodeNext / strict / declaration + sourcemap。
@@ -640,7 +613,6 @@ pnpm --filter @agentarts/harness-dsh-runtime start      # node dist/main.js
 | P3 | `main.ts`（`createDshApp`、信号关停）无单测，只覆盖进程引导，逻辑改动易回归 | `src/main.ts` | 用假 server 测一次装配 + 关停 |
 | P3 | `promptStore.remove` / `complete()` 与 `finally` 重复更新 `lastUsedAt` | `runtime.ts · PromptRun` | 收敛为单一更新点 |
 | P3 | `normalizePayload` 用条件展开构造对象，字段增删易错 | `invocation-handler.ts` | 改为逐字段赋值 + 校验函数 |
-| P3 | adapter（Scheduler/Frame）与 runtime（ACP 直连）两套实现并存，输出契约不同 | `adapter/src/main.ts` | 明确收敛方向（建议以 ACP 为唯一实现），或在 README 标注两条链路的能力差异 |
 
 ---
 
@@ -652,6 +624,6 @@ pnpm --filter @agentarts/harness-dsh-runtime start      # node dist/main.js
 | DSH | DeepSeek Harness，本包驱动的 agent 宿主；`dsh acp` 是其 ACP 服务端形态 |
 | Turn / 回合 | 一次 `session/prompt` 到 `stopReason` 的完整过程 |
 | `--patch` | DSH 的加载器覆盖文件（`insert` 插件或替换某 bundle 行 `config`） |
-| Frame | 链路 B 的 NDJSON 事件词汇（`shared/src/frames.ts`），与 ACP `session/update` 不同 |
+| Frame | Adapter WebSocket 使用的事件类型（`shared/src/frames.ts`） |
 | token 流 / 提交块 | token 流是逐 token 的 `agent/assistant-stream` 增量；提交块是回合提交后的一整段 assistant 文本 |
 | 反向请求 | 子进程向父进程发起的 JSON-RPC 请求（`session/request_permission`） |

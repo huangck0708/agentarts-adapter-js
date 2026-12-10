@@ -108,7 +108,7 @@ agent_metadata:
     expect(config.mcps).toHaveLength(1);
   });
 
-  it('supports the upper-case input alias and executable overlays', () => {
+  it('supports the upper-case input alias and profile home override', () => {
     const cwd = tempDir();
     const config = loadAdapterConfig({
       cwd,
@@ -119,9 +119,6 @@ agent_metadata:
           skills: '/mounted/skills',
           model_config: { name: 'env-model' },
         }),
-        AGENTRUN_DSH_COMMAND: 'node',
-        AGENTRUN_DSH_ARGS: '["apps/cli/lib/bin.js"]',
-        AGENTRUN_DSH_PATCHES: '["./mock.patch.yml"]',
         DSH_HOME: './home',
       },
     });
@@ -129,9 +126,7 @@ agent_metadata:
     expect(config.allowedTools).toEqual(['read', 'write']);
     expect(config.skills).toBe('/mounted/skills');
     expect(config.model.name).toBe('env-model');
-    expect(config.dsh.command).toBe('node');
-    expect(config.dsh.args).toEqual(['apps/cli/lib/bin.js']);
-    expect(config.dsh.patches).toEqual([join(cwd, 'mock.patch.yml')]);
+    expect(config.dsh.dshHome).toBe(join(cwd, 'home'));
   });
 
   it.each(['SSE', 'stdio'])('rejects unsupported MCP protocol_type %s', (protocolType) => {

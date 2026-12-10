@@ -1,7 +1,7 @@
 # @agentarts/harness-dsh-runtime
 
-Standalone TypeScript/pnpm/vitest runtime for `dsh acp` (DeepSeek Harness ACP).
-It does not modify the adapter, shared or plugin packages.
+TypeScript runtime library for `dsh acp` (DeepSeek Harness ACP).
+Start the HTTP host from the Adapter package.
 
 Architecture doc: [`../docs/runtime-architecture.md`](../docs/runtime-architecture.md)
 (layering, turn sequence, contracts, config reference, known issues).
@@ -9,12 +9,12 @@ Architecture doc: [`../docs/runtime-architecture.md`](../docs/runtime-architectu
 ## Features
 
 - One `dsh acp` child process, multiple ACP sessions (in-memory reuse).
-- `/invocations` SSE token streaming or `stream:false` JSON.
+- Typed turn handles carrying ACP events and the execution result.
 - ACP permission reverse requests with allow/reject/cancel/callback policy.
 - AgentArts Gateway MCP targets: direct `mcpUrl` or `gatewayId + target`;
   API Key uses `Authorization: Bearer`; legacy SSE targets use the stdio bridge.
 - Session-level system prompt: `append` / `replace` / `replace-all`, 256 KB.
-- Session management actions: `list`, `close`, `cancel`, `set_config`.
+- Runtime methods for session listing, closing, cancellation and configuration.
 - Session resume: pass `acpSessionId` (a `list` result, same `cwd`) to reattach a
   persisted DSH session; the resume response carries no id, so the request value
   is kept. Resume failures map to 409 (cwd mismatch / still active) or 404 (not
@@ -34,9 +34,7 @@ Architecture doc: [`../docs/runtime-architecture.md`](../docs/runtime-architectu
 
 ```
 src/
-├── main.ts                 CLI: .env, app, graceful shutdown
-├── app.ts                  AgentArtsRuntimeApp + /invocations
-├── invocation-handler.ts   SSE / JSON / management actions
+├── turn-events.ts          Request parsing and event projection for hosted transports
 ├── runtime.ts              ACP sessions, prompt turns, token/permission routing
 ├── acp-client.ts           ACP v1 stdio JSON-RPC client
 ├── gateway.ts              AgentArts gateway target/auth/SSE bridge
@@ -59,8 +57,8 @@ plugins/
 
 ## Configuration
 
-`node dist/main.js` loads `.env` from the current directory (or
-`DSH_ENV_FILE`); inherited process env wins. See `.env.example`.
+The Adapter loads its configuration through `DSH_ENV_FILE` when supplied.
+Inherited environment variables take precedence. See `.env.example`.
 
 Key variables: `DSH_ACP_COMMAND`, `DSH_ACP_ARGS`, `DSH_AGENT_CWD`,
 `DSH_ACP_PERMISSION_MODE`, `DSH_ACP_APPROVAL_CALLBACK_URL`,

@@ -4,8 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { createInvocationHandler } from '../src/invocation-handler.js'
-import { createRuntimeApp } from '../src/app.js'
+import { createInvocationHandler } from './fixtures/legacy-invocation.js'
+import { createRuntimeApp } from './fixtures/legacy-app.js'
 import { loadConfig } from '../src/config.js'
 import { AcpRuntime } from '../src/runtime.js'
 

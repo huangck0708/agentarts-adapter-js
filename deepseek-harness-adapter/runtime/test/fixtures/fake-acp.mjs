@@ -19,6 +19,7 @@ const lines = createInterface({ input: process.stdin })
 let sessionId = 'fake-session'
 let attempt = 0
 const pending = new Map()
+const permissionReplies = new Map()
 let workspace = process.cwd()
 
 function send(message) {
@@ -43,6 +44,11 @@ lines.on('line', (line) => {
     if (message.method === 'session/cancel') {
         pending.get(message.params.sessionId)?.({ stopReason: 'cancelled' })
         pending.delete(message.params.sessionId)
+        return
+    }
+    if (message.method === undefined) {
+        permissionReplies.get(message.id)?.(message.result)
+        permissionReplies.delete(message.id)
         return
     }
     if (message.id === undefined) return
@@ -89,6 +95,25 @@ lines.on('line', (line) => {
     }
     if (message.method === 'session/prompt') {
         sessionId = message.params.sessionId
+        if (message.params.prompt[0]?.text === 'permission') {
+            const id = 'permission-' + message.id
+            pending.set(sessionId, reply)
+            permissionReplies.set(id, result => {
+                if (!pending.delete(message.params.sessionId)) return
+                update({ sessionUpdate: 'agent_message_chunk', content: {
+                    type: 'text', text: result?.outcome?.optionId ?? result?.outcome?.outcome ?? 'missing',
+                } })
+                reply({ stopReason: 'end_turn' })
+            })
+            send({ jsonrpc: '2.0', id, method: 'session/request_permission', params: {
+                sessionId, toolCall: { toolCallId: 'call-approval' },
+                options: [
+                    { optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' },
+                    { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+                ],
+            } })
+            return
+        }
         if (message.params.prompt[0]?.text === 'hang') {
             pending.set(sessionId, reply)
             return
@@ -111,7 +136,7 @@ lines.on('line', (line) => {
                         ...(text === '' ? { 'dsh-acp/attempt-reset': 'retry' } : {}) } })
             }
         }
-        const text = 'Hello'
+        const text = message.params.prompt[0]?.text === 'long-correction' ? 'Answer ' + '界😀'.repeat(1500) : 'Hello'
         update({
             sessionUpdate: 'agent_message_chunk',
             messageId: 'token-a1',

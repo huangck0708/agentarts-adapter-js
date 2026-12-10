@@ -12,15 +12,21 @@ import {
     mergeMcpServers,
     normalizeMcpServers,
 } from './gateway.js'
-import { PermissionBroker, permissionOutcome, type PermissionOption } from './permission.js'
+import { InteractivePermissions, PermissionBroker, permissionOutcome, type PermissionOption } from './permission.js'
 import { SystemPromptStore, normalizeSystemPromptMode } from './prompt.js'
+import { TURN_CONTROL_PATCH, TurnControlClient } from './turn-control.js'
 import type {
     AcpMcpServer,
+    ManagedQuestionAnswer,
     RuntimeConfig,
     RuntimeEvent,
     SessionEntry,
+    SessionStore,
     TextChannel,
     TurnHandle,
+    TurnInterruptIntent,
+    TurnInterruptResult,
+    TurnOptions,
     TurnRequest,
     TurnResult,
 } from './types.js'
@@ -80,6 +86,7 @@ export class AcpRuntime {
     readonly config: RuntimeConfig
     private client: AcpClient | null = null
     private clientPromise: Promise<AcpClient> | null = null
+    private controls?: TurnControlClient
     private readonly sessions = new Map<string, SessionEntry>()
     private readonly byAcp = new Map<string, SessionEntry>()
     private readonly queues = new Map<string, Set<() => void>>()
@@ -89,7 +96,7 @@ export class AcpRuntime {
     private permissionBroker: PermissionBroker
     private disposed = false
 
-    constructor(config: RuntimeConfig) {
+    constructor(config: RuntimeConfig, private readonly enableTurnControl = false) {
         this.config = config
         this.runnerDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-acp-runtime-'))
         this.promptStore = new SystemPromptStore()
@@ -178,7 +185,7 @@ export class AcpRuntime {
         return { sessionId: key, applied }
     }
 
-    async runTurn(request: TurnRequest, signal?: AbortSignal): Promise<TurnHandle> {
+    async runTurn(request: TurnRequest, signal?: AbortSignal, options?: TurnOptions): Promise<TurnHandle> {
         if (this.disposed) {
             throw new RuntimeError('runtime is shutting down', {
                 code: 'shutting_down',
@@ -189,8 +196,7 @@ export class AcpRuntime {
         try {
             const checkCancelled = () => { if (signal?.aborted) throw cancelledBeforeStart() }
             checkCancelled()
-            const reused = this.sessions.has(request.sessionId)
-            const entry = await this.openSession(request, signal)
+            const { entry, reused } = await this.openSession(request, options, signal)
             const client = await this.ensureClient()
             checkCancelled()
             if (this.sessions.get(request.sessionId) !== entry || entry.quarantined) {
@@ -208,19 +214,36 @@ export class AcpRuntime {
                           ...this.config.permission,
                           ...request.permission,
                       })
+            const interactivePermissions = options?.interactivePermissions ? new InteractivePermissions() : undefined
             const run = new PromptRun({
                 runtime: this,
                 client,
                 entry,
                 request,
+                requestId: options?.requestId,
                 reused,
                 promptStore: this.promptStore,
                 permissionBroker,
+                interactivePermissions,
+                controls: options?.turnControl ? this.controls : undefined,
+                skills: options?.skills,
+                committedTextOnly: options?.committedTextOnly,
                 queue,
             })
             entry.current = run
+            try {
+                await run.prepare(signal)
+                if (this.sessions.get(request.sessionId) !== entry || entry.quarantined || this.client !== client) {
+                    await run.releaseControl()
+                    throw new RuntimeError('session closed during preparation', { code: 'session_unavailable', statusCode: 503 })
+                }
+            } catch (error) {
+                entry.current = undefined
+                throw error
+            }
             const cancel = () => run.cancel()
             signal?.addEventListener('abort', cancel, { once: true })
+            if (signal?.aborted) cancel()
             const result = run.start().finally(() => {
                 signal?.removeEventListener('abort', cancel)
                 entry.lastUsedAt = Date.now()
@@ -231,6 +254,9 @@ export class AcpRuntime {
                 events: queue,
                 result,
                 cancel: () => run.cancel(),
+                interrupt: (intent, requestSignal) => run.interrupt(intent, requestSignal),
+                answerQuestion: (id, answers, requestSignal) => run.answerQuestion(id, answers, requestSignal),
+                answerPermission: (requestId, optionId) => interactivePermissions?.answer(requestId, optionId) ?? false,
             }
         } catch (error) {
             this.prune()
@@ -299,12 +325,16 @@ export class AcpRuntime {
                 statusCode: 503,
             })
         }
+        const controls = this.enableTurnControl
+            ? new TurnControlClient(this.runnerDir, this.config.acpEnv.AGENTRUN_DIR ?? '.') : undefined
+        this.controls = controls
         const client = new AcpClient({
             command: this.config.acpCommand,
-            args: this.config.acpArgs,
+            args: controls ? [...this.config.acpArgs, '--patch', TURN_CONTROL_PATCH] : this.config.acpArgs,
             cwd: this.runnerDir,
             env: {
                 ...this.config.acpEnv,
+                ...controls?.env,
                 DSH_ACP_TOKEN_STREAM: this.config.tokenStream ? '1' : '0',
                 DSH_SYSTEM_PROMPT_DIR: this.promptStore.dir,
             },
@@ -343,23 +373,35 @@ export class AcpRuntime {
         return this.clientPromise
     }
 
-    private async openSession(request: TurnRequest, signal?: AbortSignal): Promise<SessionEntry> {
-        const existing = this.sessions.get(request.sessionId)
-        const cwd = path.resolve(request.cwd ?? this.config.workspaceCwd)
-        if (existing !== undefined) {
-            if (existing.quarantined) throw new RuntimeError('session cleanup required', {
-                code: 'session_unavailable', statusCode: 503,
+    private async openSession(request: TurnRequest, options?: TurnOptions, signal?: AbortSignal) {
+        const store = options?.sessionStore
+        if (store && request.acpSessionId !== undefined) {
+            throw new RuntimeError('ACP session is assigned by the runtime', {
+                code: 'invalid_request', statusCode: 400,
             })
-            if (existing.cwd !== cwd) {
-                throw new RuntimeError('session cwd mismatch', {
-                    code: 'session_cwd_mismatch',
-                    statusCode: 409,
-                })
-            }
-            return existing
         }
+        const existing = this.sessions.get(request.sessionId)
+        if (existing?.quarantined) throw new RuntimeError('session cleanup required', {
+            code: 'session_unavailable', statusCode: 503,
+        })
+        const stored = store && !existing ? await waitForSetup(store.get(request.sessionId), signal) : undefined
+        const binding = existing ?? stored
+        const requestedCwd = path.resolve(request.cwd ?? (store ? binding?.cwd : undefined) ?? this.config.workspaceCwd)
+        const resolveCwd = options?.resolveCwd
+        const cwd = resolveCwd ? await waitForSetup(resolveCwd(requestedCwd), signal) : requestedCwd
+        if (binding && binding.cwd !== cwd) {
+            let boundCwd = binding.cwd
+            if (resolveCwd) {
+                boundCwd = boundCwd === requestedCwd ? cwd : await waitForSetup(resolveCwd(boundCwd), signal)
+            }
+            if (boundCwd !== cwd) {
+                throw new RuntimeError('session cwd mismatch', { code: 'session_cwd_mismatch', statusCode: 409 })
+            }
+        }
+        if (existing) return { entry: existing, reused: true }
 
-        if (request.acpSessionId && this.byAcp.has(request.acpSessionId)) {
+        const previousAcpId = stored?.acpSessionId ?? request.acpSessionId
+        if (previousAcpId && this.byAcp.has(previousAcpId)) {
             throw new RuntimeError('ACP session is already attached', { code: 'session_conflict', statusCode: 409 })
         }
         const client = await waitForSetup(this.ensureClient(), signal)
@@ -376,19 +418,19 @@ export class AcpRuntime {
         if (signal?.aborted) throw cancelledBeforeStart()
         let acpSessionId: string
         let configOptions: unknown
-        if (request.acpSessionId !== undefined) {
+        if (previousAcpId !== undefined) {
             // `session/resume` only answers with config options: the DSH session id
             // stays the one the caller passed (it is the persistence key).
             const resumed = await client
                 .resumeSession({
-                    sessionId: request.acpSessionId,
+                    sessionId: previousAcpId,
                     cwd,
                     mcpServers: mcpServers as unknown as Record<string, unknown>[],
                 })
                 .catch((error: unknown) => {
                     throw resumeError(error)
                 })
-            acpSessionId = request.acpSessionId
+            acpSessionId = previousAcpId
             configOptions = resumed.configOptions
         } else {
             const created = await client.newSession({
@@ -417,6 +459,8 @@ export class AcpRuntime {
             if (signal?.aborted) throw cancelledBeforeStart()
             await this.applyModelConfig(client, entry, configOptions)
             if (signal?.aborted) throw cancelledBeforeStart()
+            if (store && !stored) await store.bind(entry.key, { acpSessionId, cwd })
+            if (signal?.aborted) throw cancelledBeforeStart()
         } catch (error) {
             await client.closeSession(entry.acpSessionId).catch(() => {})
             throw error
@@ -424,7 +468,7 @@ export class AcpRuntime {
         this.sessions.set(entry.key, entry)
         this.byAcp.set(entry.acpSessionId, entry)
         this.prune()
-        return entry
+        return { entry, reused: stored !== undefined }
     }
 
     private async applyModelConfig(
@@ -500,9 +544,14 @@ interface PromptRunOptions {
     client: AcpClient
     entry: SessionEntry
     request: TurnRequest
+    requestId?: string
     reused: boolean
     promptStore: SystemPromptStore
     permissionBroker: PermissionBroker
+    interactivePermissions?: InteractivePermissions
+    controls?: TurnControlClient
+    skills?: readonly string[]
+    committedTextOnly?: boolean
     queue: AsyncQueue<RuntimeEvent>
 }
 
@@ -511,18 +560,27 @@ class PromptRun implements PromptRunHooks {
     private readonly client: AcpClient
     private readonly entry: SessionEntry
     private readonly request: TurnRequest
+    private readonly requestId: string
     private readonly reused: boolean
     private readonly promptStore: SystemPromptStore
     private readonly permissionBroker: PermissionBroker
+    private readonly interactivePermissions?: InteractivePermissions
+    private readonly controls?: TurnControlClient
+    private readonly skills: readonly string[]
+    private readonly committedTextOnly: boolean
+    private controlReady = false
     private readonly queue: AsyncQueue<RuntimeEvent>
     private readonly text = new Map<TextChannel, TextState>()
     private overflow = false
     private controller = new AbortController()
     private settled = false
     private cancelled = false
+    private prompting = false
     private timedOut = false
     private readonly runId = randomUUID()
     private timer: NodeJS.Timeout | null = null
+    private timeRemaining: number
+    private timeStarted = 0
     private grace?: NodeJS.Timeout
     private readonly promptDeadline = new AbortController()
 
@@ -531,14 +589,46 @@ class PromptRun implements PromptRunHooks {
         this.client = options.client
         this.entry = options.entry
         this.request = options.request
+        this.requestId = options.requestId ?? randomUUID()
         this.reused = options.reused
         this.promptStore = options.promptStore
         this.permissionBroker = options.permissionBroker
+        this.interactivePermissions = options.interactivePermissions
+        this.controls = options.controls
+        this.skills = options.skills ?? []
+        this.committedTextOnly = options.committedTextOnly ?? false
         this.queue = options.queue
+        this.timeRemaining = this.request.timeoutMs ?? this.runtime.config.promptTimeoutMs
+    }
+
+    async prepare(signal?: AbortSignal): Promise<void> {
+        const cancellation = signal ? AbortSignal.any([signal, this.controller.signal]) : this.controller.signal
+        try {
+            const result = await this.controls?.request('prepare', this.entry.acpSessionId, this.runId, cancellation,
+                { skills: this.skills })
+            if (result?.ok === false) {
+                throw new RuntimeError(result.message, { code: result.code ?? 'dsh_control_unavailable',
+                    statusCode: result.code === 'invalid_skill' ? 400 : 503 })
+            }
+            this.controlReady = result?.ok === true
+            if (cancellation.aborted) throw cancelledBeforeStart()
+            if (this.skills.length && !this.controlReady) {
+                throw new RuntimeError('Skill selection requires the DSH Managed Chat plugin', { statusCode: 503 })
+            }
+        } catch (error) {
+            if (this.controlReady || cancellation.aborted) await this.releaseControl()
+            if (cancellation.aborted) throw cancelledBeforeStart()
+            throw error
+        }
+    }
+
+    async releaseControl(): Promise<void> {
+        await this.controls?.request('release', this.entry.acpSessionId, this.runId).catch(() => {})
     }
 
     async start(): Promise<TurnResult> {
         try {
+            if (this.cancelled) throw cancelledBeforeStart()
             const prompt = this.request.systemPrompt ?? this.runtime.config.systemPrompt?.text
             if (prompt !== undefined && prompt.trim() !== '') {
                 this.promptStore.write(
@@ -563,22 +653,20 @@ class PromptRun implements PromptRunHooks {
             this.emit({
                 type: 'run_started',
                 runId: this.runId,
-                requestId: randomUUID(),
+                requestId: this.requestId,
                 sessionId: this.entry.key,
                 acpSessionId: this.entry.acpSessionId,
             })
 
-            const timeoutMs = this.request.timeoutMs ?? this.runtime.config.promptTimeoutMs
-            this.timer = setTimeout(() => {
-                if (!this.cancelled) {
-                    this.timedOut = true
-                    this.cancel()
-                }
-            }, timeoutMs)
+            this.startTimer()
 
-            const result = await this.client.prompt(this.entry.acpSessionId, [
-                { type: 'text', text: this.request.prompt },
-            ], this.promptDeadline.signal)
+            // Reuse DSH's explicit skill invocation syntax after validating the selected names.
+            const text = this.skills.length
+                ? this.skills.map(skill => '/' + skill).join(' ') + '\n' + this.request.prompt
+                : this.request.prompt
+            this.prompting = true
+            const result = await this.client.prompt(this.entry.acpSessionId, [{ type: 'text', text }], this.promptDeadline.signal)
+                .finally(() => { this.prompting = false })
             if (this.cancelled || result?.stopReason === 'cancelled') {
                 this.cancelled = true
                 throw new RuntimeError('prompt cancelled', { code: 'cancelled', statusCode: 499 })
@@ -588,7 +676,7 @@ class PromptRun implements PromptRunHooks {
             const output = this.finalText('message')
             const thought = this.finalText('thought')
             for (const [channel, state] of this.text) {
-                if (state.token && state.committed !== '' && state.committed !== state.text) {
+                if (!this.committedTextOnly && state.token && state.committed !== '' && state.committed !== state.text) {
                     this.emit({
                         type: 'text_correction',
                         channel,
@@ -661,17 +749,76 @@ class PromptRun implements PromptRunHooks {
                 },
             }
         } finally {
+            this.prompting = false
             if (this.timer !== null) clearTimeout(this.timer)
             clearTimeout(this.grace)
             this.settled = true
+            this.controller.abort()
+            if (this.controlReady) await this.releaseControl()
             this.promptStore.remove(this.entry.acpSessionId)
             this.runtime.complete(this.entry)
         }
     }
 
+    private startTimer() {
+        this.timeStarted = performance.now()
+        this.timer = setTimeout(() => {
+            if (!this.cancelled) {
+                this.timedOut = true
+                this.cancel()
+            }
+        }, this.timeRemaining)
+    }
+
+    async interrupt(intent: TurnInterruptIntent, signal: AbortSignal): Promise<TurnInterruptResult> {
+        const inactive = { ok: false, message: 'No matching DSH turn is active' } as const
+        if (this.settled || this.cancelled || signal.aborted) return inactive
+        if (!this.controlReady || !this.controls) {
+            if (intent !== 'cancel') return { ok: false, message: 'DSH turn control is unavailable' }
+            this.cancel()
+            return { ok: true }
+        }
+        const result = await this.controls.request(intent, this.entry.acpSessionId, this.runId,
+            intent === 'pause' ? AbortSignal.any([this.controller.signal, signal]) : undefined).catch(() => undefined)
+        if (!result) return { ok: false, message: 'DSH turn control is unavailable' }
+        if (!result.ok) return result
+        if (intent === 'cancel' || intent === 'supplement') {
+            this.cancel()
+            return result
+        }
+        if (intent === 'pause') {
+            if (this.settled || this.cancelled) return inactive
+            if (this.timer !== null) clearTimeout(this.timer)
+            this.timer = null
+            this.timeRemaining = Math.max(1, this.timeRemaining - (performance.now() - this.timeStarted))
+            this.emit({ type: 'invocation_paused' })
+        } else if (!this.settled && !this.cancelled) {
+            this.startTimer()
+        }
+        return result
+    }
+
+    async answerQuestion(id: string, answers: ManagedQuestionAnswer[], signal: AbortSignal): Promise<boolean> {
+        if (!this.controlReady || this.settled || this.cancelled) return false
+        signal.throwIfAborted()
+        return (await this.controls?.request('answer', this.entry.acpSessionId, this.runId,
+            this.controller.signal, { id, answers }))?.ok === true
+    }
+
     onUpdate(update: Record<string, unknown>): void {
         if (this.settled || this.cancelled) return
         const kind = update.sessionUpdate
+        if (this.controlReady && kind === 'agentarts_model_usage') {
+            const { model, usage, latency, firstToken, resultType } = update
+            this.emit({ type: 'model_usage', model, usage, latency, firstToken, resultType } as
+                Extract<RuntimeEvent, { type: 'model_usage' }>)
+            return
+        }
+        if (this.controlReady && kind === 'agentarts_question') {
+            const { id, source, questions } = update
+            this.emit({ type: 'managed_question', id, source, questions } as Extract<RuntimeEvent, { type: 'managed_question' }>)
+            return
+        }
         const tokenMeta = update._meta as Record<string, unknown> | undefined
         const isToken = tokenMeta?.['dsh-acp/token'] === true
         const attemptId = typeof tokenMeta?.attemptId === 'string' ? tokenMeta.attemptId : undefined
@@ -681,8 +828,10 @@ class PromptRun implements PromptRunHooks {
                 if (state.preview?.id !== attemptId) continue
                 state.text = state.text.slice(0, state.preview.start)
                 delete state.preview
-                this.emit({ type: 'text_correction', channel, text: state.text,
-                    messageId: state.messageId, reason: 'model attempt reset' })
+                if (!this.committedTextOnly) {
+                    this.emit({ type: 'text_correction', channel, text: state.text,
+                        messageId: state.messageId, reason: 'model attempt reset' })
+                }
             }
             return
         }
@@ -717,6 +866,7 @@ class PromptRun implements PromptRunHooks {
                     state.preview = { id: attemptId, start: state.text.length }
                 }
                 state.text += text
+                if (this.committedTextOnly) return
                 this.emit({
                     type: 'text_delta',
                     channel,
@@ -727,13 +877,15 @@ class PromptRun implements PromptRunHooks {
                     token: true,
                 })
             } else {
+                const offset = state.committed.length
                 state.committed += text
-                if (!state.token) {
-                    state.text += text
+                if (!state.token) state.text += text
+                if (this.committedTextOnly || !state.token) {
                     this.emit({
                         type: 'text_delta',
                         channel,
                         delta: text,
+                        ...(this.committedTextOnly ? { offset } : {}),
                         messageId: state.messageId,
                         token: false,
                     })
@@ -779,29 +931,23 @@ class PromptRun implements PromptRunHooks {
 
     async onPermission(params: Record<string, unknown>): Promise<unknown> {
         const options = (Array.isArray(params.options) ? params.options : []) as PermissionOption[]
+        const toolCall = params.toolCall as { toolCallId?: unknown } | undefined
         const requestId =
-            typeof (params.toolCall as { toolCallId?: unknown } | undefined)?.toolCallId ===
-            'string'
-                ? String((params.toolCall as { toolCallId: string }).toolCallId)
+            !this.interactivePermissions && typeof toolCall?.toolCallId === 'string'
+                ? toolCall.toolCallId
                 : randomUUID()
+        const expiresAt = Date.now() + (this.request.permission?.timeoutMs ?? this.runtime.config.permission.timeoutMs)
+        const request = { requestId, sessionId: this.entry.key, toolCall: params.toolCall, options }
         this.emit({
             type: 'permission_request',
-            requestId,
-            sessionId: this.entry.key,
+            ...request,
             acpSessionId: this.entry.acpSessionId,
-            toolCall: params.toolCall,
-            options,
-            expiresAt: Date.now() + this.runtime.config.permission.timeoutMs,
+            expiresAt,
         })
-        const decision = await this.permissionBroker.decide(
-            {
-                requestId,
-                sessionId: this.entry.key,
-                toolCall: params.toolCall,
-                options,
-            },
-            this.controller.signal,
-        )
+        const signal = this.controller.signal
+        const decision = this.interactivePermissions
+            ? await this.interactivePermissions.wait(request, expiresAt, signal)
+            : await this.permissionBroker.decide(request, signal)
         this.emit({
             type: 'permission_resolved',
             requestId,
@@ -816,6 +962,7 @@ class PromptRun implements PromptRunHooks {
         if (this.settled || this.cancelled) return
         this.cancelled = true
         this.controller.abort()
+        if (!this.prompting) return
         this.grace = setTimeout(() => this.promptDeadline.abort(), 5000)
         if (this.client.running) this.client.cancel(this.entry.acpSessionId)
     }

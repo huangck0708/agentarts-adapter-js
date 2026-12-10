@@ -1,7 +1,5 @@
 export { AcpRuntime } from './runtime.js'
-export { createRuntimeApp } from './app.js'
-export { createDshApp } from './main.js'
-export { createInvocationHandler, handleAction, normalizePayload, project } from './invocation-handler.js'
+export { normalizePayload, project } from './turn-events.js'
 export { loadConfig, loadDotEnv, parseAcpChildEnv, splitArgs } from './config.js'
 export { AcpClient } from './acp-client.js'
 export { GatewayResolver, describeMcpServers, mergeMcpServers } from './gateway.js'

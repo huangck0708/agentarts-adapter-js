@@ -4,7 +4,6 @@ import { readCloudPerformance } from '@agentarts/harness-dsh-shared'
 import { normalizeMcpServers } from './gateway.js'
 import { readMetadata, childEnvironment } from './metadata.js'
 import type {
-    AgentRuntimeType,
     GatewayConfig,
     PermissionConfig,
     RuntimeConfig,
@@ -186,8 +185,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig 
                           ? systemModeRaw
                           : 'append',
               }
-    const agentRuntimeType = (stringEnv(env, 'AGENT_RUNTIME_TYPE') || 'DSH') as AgentRuntimeType
-
     return {
         acpCommand: command,
         acpArgs: supervisedArgs,
@@ -221,6 +218,5 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig 
             18092,
         ),
         logLevel: stringEnv(env, 'DSH_ACP_LOG_LEVEL') ?? 'info',
-        agentRuntimeType,
     }
 }

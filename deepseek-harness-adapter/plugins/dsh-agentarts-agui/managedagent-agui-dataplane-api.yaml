@@ -1,0 +1,186 @@
+openapi: 3.0.3
+info:
+  title: Managed Agent AG-UI DataPlane API
+  version: v1
+  description: |
+    DeepSeek Harness 托管端的 AG-UI 1.0 文本执行接口。通过 PREFIX_MATCH 部署，
+    网关转发到容器的 /ag-ui。threadId 用于续聊，runId 标识一次执行。
+    会话历史查询和反问恢复暂未开放。
+servers:
+  - url: https://{gateway_domain}
+    variables:
+      gateway_domain:
+        default: gateway.example.com
+        description: 智能体运行时访问域名。
+externalDocs:
+  url: https://docs.ag-ui.com/
+security:
+  - RuntimeAuthorization: []
+paths:
+  /runtimes/{runtime_name}/invocations/ag-ui:
+    parameters:
+      - $ref: '#/components/parameters/RuntimeName'
+    post:
+      operationId: RunAguiAgent
+      summary: 发起 AG-UI 执行
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/GatewayUserId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunAgentInput'
+            example:
+              protocolVersion: '1.0'
+              threadId: thread-001
+              runId: run-001
+              messages:
+                - id: user-001
+                  role: user
+                  content: 请用一句话总结这段对话
+      responses:
+        '200':
+          description: |
+            SSE。每帧 data 为一个 JSON 对象，事件类型由对象中的 type 提供。
+            流以 RUN_STARTED 开始，以 RUN_FINISHED 或 RUN_ERROR 结束。
+            TOOL_CALL 系列事件报告服务端已执行的工具。
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                data: {"type":"RUN_STARTED","threadId":"thread-001","runId":"run-001","protocolVersion":"1.0"}
+
+                data: {"type":"TEXT_MESSAGE_START","messageId":"assistant-001","role":"assistant"}
+
+                data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"assistant-001","delta":"本轮讨论了运行时接口。"}
+
+                data: {"type":"TEXT_MESSAGE_END","messageId":"assistant-001"}
+
+                data: {"type":"RUN_FINISHED","threadId":"thread-001","runId":"run-001","outcome":{"type":"success"}}
+
+          x-sse-event-schema:
+            $ref: '#/components/schemas/RunEvent'
+        '400':
+          $ref: '#/components/responses/RuntimeError'
+        '401':
+          $ref: '#/components/responses/RuntimeError'
+        '404':
+          $ref: '#/components/responses/RuntimeError'
+        '409':
+          description: 同一线程已有活动执行，或相同 runId 已被用于另一份输入。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+              example:
+                error: RUN_ALREADY_ACTIVE
+        '503':
+          $ref: '#/components/responses/RuntimeError'
+        default:
+          $ref: '#/components/responses/RuntimeError'
+components:
+  securitySchemes:
+    RuntimeAuthorization:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: 使用该运行时网关配置的认证凭据。
+  parameters:
+    RuntimeName:
+      name: runtime_name
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[a-z][a-z0-9-]{0,46}[a-z0-9]$'
+    SessionId:
+      name: X-Hw-Agentarts-Session-Id
+      in: header
+      required: true
+      description: 运行时网关会话标识。AG-UI 使用请求体中的 threadId 关联对话。
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9_-]{1,64}$'
+    GatewayUserId:
+      name: X-Hw-Agentgateway-User-Id
+      in: header
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  responses:
+    RuntimeError:
+      description: 网关或运行时在开始 SSE 前返回的 HTTP 错误。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+  schemas:
+    RunAgentInput:
+      type: object
+      required: [threadId, runId, messages]
+      properties:
+        threadId: { type: string, minLength: 1 }
+        runId: { type: string, minLength: 1 }
+        protocolVersion: { type: string, example: '1.0' }
+        messages:
+          type: array
+          minItems: 1
+          description: 最后一条消息必须是 user，并提供非空文本。其他消息按 AG-UI 定义编码。
+          items:
+            $ref: '#/components/schemas/Message'
+        context:
+          type: array
+          items:
+            type: object
+        state: {}
+        tools:
+          type: array
+          description: AG-UI 客户端工具声明。此文本执行接口使用 DSH 服务端工具。
+          items:
+            type: object
+        forwardedProps: {}
+    Message:
+      type: object
+      required: [id, role]
+      properties:
+        id: { type: string }
+        role: { type: string }
+        content:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+                required: [type, text]
+                properties:
+                  type: { type: string, enum: [text] }
+                  text: { type: string }
+    RunEvent:
+      type: object
+      required: [type]
+      description: |
+        事件字段按 AG-UI 1.0 定义。类型包含运行状态、文本、工具活动和快照。
+        文本修正或已完成 runId 的重放可产生快照。
+      properties:
+        type:
+          type: string
+          enum: [RUN_STARTED, RUN_FINISHED, RUN_ERROR, TEXT_MESSAGE_START, TEXT_MESSAGE_CONTENT, TEXT_MESSAGE_END,
+                 TOOL_CALL_START, TOOL_CALL_ARGS, TOOL_CALL_END, TOOL_CALL_RESULT, MESSAGES_SNAPSHOT, STATE_SNAPSHOT]
+        threadId: { type: string }
+        runId: { type: string }
+        messageId: { type: string }
+        toolCallId: { type: string }
+        delta: { type: string }
+        message: { type: string }
+        code: { type: string }
+      additionalProperties: true
+    ErrorBody:
+      type: object
+      properties:
+        error: { type: string }
+        code: { type: integer }
+        message: { type: string }

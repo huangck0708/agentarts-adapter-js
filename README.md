@@ -24,7 +24,7 @@ npx agentarts-adapter start
 
 在 `deepseek-harness-adapter` 下运行 `pnpm install --frozen-lockfile` 和 `pnpm pack:npm`，产物位于 `dist/npm/`。传入产物路径运行 `node scripts/verify-npm.mjs <tarball>`，可在临时目录验证安装、profile 插件加载和模拟 DSH 调用。
 
-GitHub Actions 的 **Build and publish npm package** 在 PR 和手动运行时生成供下载的 `agentarts-adapter-js-npm` artifact。
+GitHub Actions 的 **Build and verify npm package** 在面向 `main` 的 PR 和手动运行时生成供下载的 `agentarts-adapter-js-npm` artifact。**Build and publish npm package** 只在推送 `v*` 标签时运行。
 
 ### 首次配置 Trusted Publishing
 

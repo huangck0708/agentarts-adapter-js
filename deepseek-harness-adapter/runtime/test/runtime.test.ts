@@ -32,6 +32,43 @@ afterEach(() => {
 })
 
 describe('ACP runtime', () => {
+    it('waits for a valid interactive permission answer and accepts it only once', async () => {
+        const runtime = new AcpRuntime(config())
+        try {
+            const turn = await runtime.runTurn({ sessionId: 'approval', prompt: 'permission' },
+                undefined, { interactivePermissions: true })
+            const events = turn.events[Symbol.asyncIterator]()
+            let event = await events.next()
+            while (!event.done && event.value.type !== 'permission_request') event = await events.next()
+            expect(event.value).toMatchObject({ type: 'permission_request', sessionId: 'approval' })
+            const { requestId } = event.value as Extract<RuntimeEvent, { type: 'permission_request' }>
+            expect(turn.answerPermission('another-request', 'allow-once')).toBe(false)
+            expect(turn.answerPermission(requestId, 'unknown-option')).toBe(false)
+            expect(turn.answerPermission(requestId, 'reject-once')).toBe(true)
+            expect(turn.answerPermission(requestId, 'allow-once')).toBe(false)
+            expect(await turn.result).toMatchObject({ ok: true, output: 'reject-once' })
+        } finally {
+            await runtime.dispose()
+        }
+    })
+
+    it('clears pending interactive permission when the turn is cancelled', async () => {
+        const runtime = new AcpRuntime(config())
+        try {
+            const turn = await runtime.runTurn({ sessionId: 'approval', prompt: 'permission' },
+                undefined, { interactivePermissions: true })
+            for await (const event of turn.events) {
+                if (event.type !== 'permission_request') continue
+                turn.cancel()
+                expect(turn.answerPermission(event.requestId, 'allow-once')).toBe(false)
+                break
+            }
+            expect(await turn.result).toMatchObject({ ok: false, stopReason: 'cancelled' })
+        } finally {
+            await runtime.dispose()
+        }
+    })
+
     it('withdraws a failed preview before publishing the retried answer', async () => {
         const runtime = new AcpRuntime(config())
         try {

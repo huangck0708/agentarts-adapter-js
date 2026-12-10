@@ -47,16 +47,14 @@ function modelProviderRows(config: AdapterConfig): UnknownRecord[] {
 
 const sessionStoreRoot = `!!js "(process.env.AGENTRUN_DIR || '/home/agentarts') + '/sessions'"`;
 
-/** Render the selected surface and its profile-level overrides. */
+/** Render the ACP profile and its overrides. */
 export function renderPatch(
   config: AdapterConfig,
   template: string,
 ): { patch: string; expected: readonly ExpectedPluginRow[] } {
-  const { performance, profile } = config.dsh;
-  const headless = profile === 'headless';
+  const { performance } = config.dsh;
   const cloudPersistence = performance.includes('persistence');
   const expected: ExpectedPluginRow[] = [
-    // ACP 路线没有 headless-runner（由 dsh-acp-app 提供执行），不要对它做存在性对账。
     { id: 'ptc-runtime', disabled: true },
     { id: 'workflow-ptc', disabled: true },
     { id: 'tool-workflow', disabled: true },
@@ -75,12 +73,6 @@ export function renderPatch(
   if (config.memory !== undefined) {
     expected.push({ id: 'dsh-agentarts-memory', disabled: false });
   }
-  // ACP 下 system prompt 由 DSH_SYSTEM_PROMPT 统一处理（promptStore + system-prompt-injector），
-  // 不再通过 profile 的 system-prompt 行 personaPrefix 下发，避免同一段指令被注入两遍。
-  const systemRows: UnknownRecord[] = [];
-  if (headless && config.systemPrompt) {
-    systemRows.push({ id: 'system-prompt', config: { personaPrefix: config.systemPrompt } });
-  }
   const skillRows: UnknownRecord[] = [];
   // OBS form ("skillId:skillName:skillVer") is handled by the dsh-skill-obs bundle, which also
   // supplies customSkillDirs. Only a real local directory is rendered here.
@@ -93,34 +85,33 @@ export function renderPatch(
     skillRows.push({ id: 'skill-filesystem', config: configValue });
     expected.push({ id: 'skill-filesystem', config: configValue });
   }
-  // ACP 下 MCP 通过 session/new 的 mcpServers 传入，不再渲染 dsh-mcp-client 行。
-  const mcpPatch = '';
   const modelRows = modelProviderRows(config);
-  if (!headless && performance.includes('tools')) {
+  if (performance.includes('tools')) {
     modelRows.push({ id: 'acp', config: { provider: config.model.provider, model: config.model.name } });
   }
   let patch = template
     .replaceAll('{{MODEL_PROVIDER}}', JSON.stringify(config.model.provider))
     .replaceAll('{{MODEL_NAME}}', JSON.stringify(config.model.name))
     .replace('{{MODEL_PROVIDERS}}', yamlRows(modelRows))
-    .replace('{{SYSTEM_PROMPT_ROW}}', yamlRows(systemRows))
-    .replace('{{SKILL_ROW}}', yamlRows(skillRows))
-    .replace('{{MCP_SERVERS}}', mcpPatch);
+    .replace('{{SKILL_ROW}}', yamlRows(skillRows));
   if (performance.includes('stream')) {
-    patch += `\n- id: dsh-agentarts-assistant-stream\n  disabled: false\n  config:\n    transport: ${headless ? 'headless' : 'acp'}\n`;
-    if (!headless) {
-      patch += `    emitReasoning: true\n    enabled: !!js "process.env.DSH_ACP_TOKEN_STREAM !== '0'"\n`;
-    }
+    patch += `\n- id: dsh-agentarts-assistant-stream
+  disabled: false
+  config:
+    transport: acp
+    emitReasoning: true
+    enabled: !!js "process.env.DSH_ACP_TOKEN_STREAM !== '0'"
+`;
     expected.push({ id: 'dsh-agentarts-assistant-stream', disabled: false });
   }
   if (performance.includes('tools')) expected.push({ id: 'dsh-agentarts-task-optimizer', disabled: false });
   if (performance.includes('checkpoint')) {
     expected.push({ id: 'session-checkpoint-policy', disabled: true }, { id: 'dsh-agentarts-session-checkpoint-policy', disabled: false });
   }
-  if (cloudPersistence || headless) {
-    const id = cloudPersistence ? 'dsh-agentarts-session-persistence-jsonl' : 'session-persistence-jsonl';
+  if (cloudPersistence) {
+    const id = 'dsh-agentarts-session-persistence-jsonl';
     patch += `\n- id: ${id}\n  config:\n    root: ${sessionStoreRoot}\n    compression: zstd\n`;
-    if (cloudPersistence) expected.push({ id, disabled: false });
+    expected.push({ id, disabled: false });
   }
   return { patch, expected };
 }
@@ -287,7 +278,6 @@ export function materializeProfile(
   }
   const optionalPlugins: HostPlugin[] = [];
   const profileBundles = [...expectedBundles];
-  if (config.dsh.profile === 'headless') profileBundles[1] = '@deepseek-ai/dsh-headless';
   const dependencies = { ...packageManifest.dependencies };
   for (const [feature, directory] of PERFORMANCE_PLUGINS) {
     const name = `@agentarts/${directory}`;
@@ -304,7 +294,7 @@ export function materializeProfile(
   const profilePackageJson = JSON.stringify({ ...packageManifest, dependencies,
     dsh: { profile: { bundles: profileBundles } } }, null, 2);
   const rootConfig = readFileSync(join(templateDir, 'cordis.yml'), 'utf8');
-  const profileDir = join(config.dsh.dshHome, 'profiles', config.dsh.profile);
+  const profileDir = join(config.dsh.dshHome, 'profiles', 'acp');
   mkdirSync(profileDir, { recursive: true });
   materializeHostPlugins(profileDir, [...HOST_PLUGINS, ...optionalPlugins]);
   writeFileSync(join(profileDir, 'package.json'), `${profilePackageJson}\n`);

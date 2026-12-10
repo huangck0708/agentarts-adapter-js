@@ -15,20 +15,25 @@ export const inject = ['agentArtsHost']
 
 export function apply(ctx: ProtocolContext<AgentArtsHost>, config: { maxRequests?: number } = {}) {
     const host = ctx.get('agentArtsHost')
-    const origin = new URL(process.env.AGENTARTS_PROTOCOL_PUBLIC_ORIGIN ?? `http://127.0.0.1:${host.port}`).origin
+    const publicBase = process.env.AGENTARTS_PROTOCOL_PUBLIC_ORIGIN || `http://127.0.0.1:${host.port}`
     ctx.effect(() => {
-        const registration = sdk.mountA2aHttp(host.app, a2aOptions(host.protocolOptions(), origin, config.maxRequests))
+        const registration = mountHostedA2a(host.app, host.protocolOptions(), publicBase, config.maxRequests)
         return () => registration.dispose()
     }, 'agentarts.a2a')
 }
 
-function a2aOptions({ executeTurn, ...options }: ProtocolOptions, origin: string, maxRequests?: number): A2aOptions {
+function a2aOptions({ executeTurn, ...options }: ProtocolOptions, publicBase: string, maxRequests?: number): A2aOptions {
+    const url = new URL(publicBase)
+    if (url.username || url.password || url.search || url.hash) throw new Error('Invalid A2A public base URL')
+    const publicPathPrefix = url.pathname.replace(/\/+$/, '')
+    const base = url.origin + publicPathPrefix
     return {
         ...options,
         maxRequests,
+        publicPathPrefix,
         agentCard: sdk.AgentCard.fromJSON({ name: 'AgentArts Harness', description: 'Managed harness text agent', version: '1.0',
-            supportedInterfaces: [{ url: origin + '/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
-                { url: origin + '/a2a/rest', protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' }],
+            supportedInterfaces: [{ url: base + '/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
+                { url: base + '/a2a/rest', protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' }],
             defaultInputModes: ['text/plain'], defaultOutputModes: ['text/plain'], skills: [],
             securitySchemes: { bearer: { httpAuthSecurityScheme: { scheme: 'bearer' } } },
             securityRequirements: [{ schemes: { bearer: { list: [] } } }],
@@ -56,6 +61,6 @@ function a2aOptions({ executeTurn, ...options }: ProtocolOptions, origin: string
     }
 }
 
-export function createStandaloneA2aService(app: AgentArtsRuntimeApp, options: ProtocolOptions, origin: string) {
-    return sdk.createA2aService({ ...a2aOptions(options, origin), runtime: app })
+export function mountHostedA2a(app: AgentArtsRuntimeApp, options: ProtocolOptions, publicBase: string, maxRequests?: number) {
+    return sdk.mountA2aHttp(app, a2aOptions(options, publicBase, maxRequests))
 }

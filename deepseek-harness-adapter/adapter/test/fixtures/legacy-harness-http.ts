@@ -1,20 +1,9 @@
-import { randomUUID } from 'node:crypto'
 import { JsonResponse, StreamingResponse, type RequestContext } from '@huaweicloud/agentarts-sdk/sdk/runtime'
-import { SESSION_HEADER } from '../types.js'
-import type { HarnessRequest, HarnessRunner } from '../runner.js'
+import { SESSION_HEADER } from '../../src/types.js'
+import { decodeRequest } from '../../src/handlers/harness-ws.js'
+import type { HarnessRunner } from '../../src/runner.js'
 
-export function decodeRequest(body: Record<string, unknown>, fallback?: string | null): HarnessRequest {
-    const prompt = [body?.prompt, body?.input, body?.message].find(v => typeof v === 'string' && v.length > 0)
-    if (typeof prompt !== 'string') throw Object.assign(new Error('prompt is required'), { code: 'invalid_request', statusCode: 400 })
-    return {
-        prompt,
-        sessionId: typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : fallback || randomUUID(),
-        stream: body.stream !== false,
-        eventId: typeof body.eventId === 'string' && body.eventId ? body.eventId : undefined,
-        attempt: typeof body.attempt === 'number' && Number.isSafeInteger(body.attempt) && body.attempt > 0 ? body.attempt : 1,
-        options: body,
-    }
-}
+export { decodeRequest }
 
 type ActionHandler = (action: string, body: Record<string, unknown>, context?: RequestContext) => Promise<JsonResponse>
 

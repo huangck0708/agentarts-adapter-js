@@ -21,7 +21,7 @@ export async function apply(ctx: HostContext) {
     loadDotEnv(process.env.DSH_ENV_FILE)
     const config = await loadHostedDshConfig()
     const dsh = new DshRunner(config)
-    const hosted = prepareHostedHarness(dsh, config, (action, body, context) => dsh.manage(action, body, context))
+    const hosted = prepareHostedHarness(dsh, config)
     let protocolOptions: ProtocolOptions | undefined
 
     // Publish the app before listening so enabled protocol rows can register during boot.

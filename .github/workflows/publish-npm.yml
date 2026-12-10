@@ -1,58 +1,15 @@
 name: Build and publish npm package
 
 on:
-  pull_request:
-    branches: [main]
   push:
     tags: ['v*']
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   package:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    defaults:
-      run:
-        working-directory: deepseek-harness-adapter
-    outputs:
-      version: ${{ steps.metadata.outputs.version }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '26'
-          registry-url: https://registry.npmjs.org
-          package-manager-cache: false
-      - uses: pnpm/action-setup@v6
-        with:
-          version: '12.21.0'
-      - name: Validate package version
-        id: metadata
-        shell: bash
-        run: |
-          version=$(node -p "require('./npm/package.json').version")
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Expected tag v$version, got $GITHUB_REF_NAME"
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm test
-      - run: node scripts/pack-npm.mjs
-      - name: Verify installation outside the checkout
-        run: node scripts/verify-npm.mjs "dist/npm/huaweicloud-agentarts-adapter-js-${VERSION}.tgz"
-        env:
-          VERSION: ${{ steps.metadata.outputs.version }}
-      - uses: actions/upload-artifact@v7
-        with:
-          name: agentarts-adapter-js-npm
-          path: deepseek-harness-adapter/dist/npm/*.tgz
-          if-no-files-found: error
+    uses: ./.github/workflows/package-npm.yml
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'

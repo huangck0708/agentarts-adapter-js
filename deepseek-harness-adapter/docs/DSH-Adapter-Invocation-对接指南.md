@@ -1,123 +1,73 @@
-# DSH Adapter Invocation 对接指南
+# DSH Adapter Managed Chat 对接指南
 
-AgentRun 通过 `POST /invocations` 发起 DSH 推理、续聊和管理会话。停止当前生成用 `action: "cancel"`，结束 Adapter 内的会话用 `action: "close"`。`action` 是请求体里的操作选择字段，省略时默认执行 `prompt`。
+部署时使用 AgentArts 网关的 `PREFIX_MATCH` 路由模式。公网调用基址为
+`https://{gateway_domain}/runtimes/{runtime_name}/invocations`，网关剥离此前缀后将请求转发到容器的同名短路径。
+本地可直接将 `BASE_URL` 设为 Adapter 的监听地址。
 
-本文适用于 `AGENT_RUNTIME_TYPE=DSH` 的 Adapter HTTP 接口，基于 Adapter 提交 `61fcb04`。示例中的 `BASE_URL` 请替换为联调环境提供的 Adapter 地址。[Adapter 源码](https://github.com/huaweicloud/agentarts-adapter-js/tree/61fcb04144451d1cc36cb448aa0994007ea885e3)
-
-## 1. 请求与 `action`
-
-请求使用 `Content-Type: application/json`。网关入站鉴权按部署环境约定。若部署通过 Agent Identity 解析模型等凭据，网关需在初始化推理请求时透传 `X-HW-AgentGateway-Workload-Access-Token`。凭据完成初始化前，缺少该请求头的推理请求会返回 `401 missing_workload_access_token`。
-
-| `action` | 用途 | 请求字段 |
+| 方法 | 基址后的路径 | 响应 |
 | --- | --- | --- |
-| `prompt` | 发起一轮推理。可省略，也可用 `invoke`、`chat` 或 `run`。 | `prompt` 必填，可用 `input` 或 `message` 作为别名。 |
-| `cancel` | 请求取消当前执行的回合。 | `sessionId`，也可通过请求头传入。 |
-| `close` | 关闭 Adapter 内的会话，并请求取消正在执行的回合。 | `sessionId`，也可通过请求头传入。 |
-| `list` | 列出 DSH 中可恢复的持久化会话。也可用 `list_sessions` 或 `sessions`。 | `cwd` 和 `cursor` 可选。用响应的 `nextCursor` 请求下一页。 |
-| `set_config` | 修改已打开会话的模型或 ACP 配置。也可用 `config`。 | `sessionId`，以及需要修改的 `model`、`reasoningEffort` 或 `configOptions`。 |
+| GET | `/ping` | 健康状态 |
+| POST | `/v1/chat/completions` | Managed Chat 命名 SSE |
+| POST | `/v1/chat/interrupt` | 控制结果 JSON |
+| GET | `/v1/chat/history?page_idx=1` | 一页 `history.message` SSE |
 
-管理请求直接返回 JSON，无需传 `prompt` 或 `stream`。不识别的 `action` 在提供会话 ID 时返回 `400 invalid_action`。
+## 发起对话
 
-## 2. 推理与续聊
+测试环境使用 `AGENTARTS_PROTOCOL_TOKEN` 配置 Bearer 凭据。新对话和续聊都发送 `query`，并在同一会话内复用
+`X-Hw-Agentarts-Session-Id`。当模型凭据需要通过 Agent Identity 解析时，Adapter 从网关请求上下文取得 WAT。
 
-| 字段 | 说明 |
-| --- | --- |
-| `sessionId` | AgentRun 用于关联一段对话的会话 ID。Adapter 优先读取请求体，其次读取请求头 `X-Hw-Agentarts-Session-Id`，两者均省略时生成 UUID。若经过有会话路由的网关，请在请求头中带上会话 ID。两处都传时使用相同值。 |
-| `stream` | 默认返回 SSE。设置为布尔值 `false` 时，等待回合结束后返回 JSON。 |
-| `timeoutMs` | 可选。推理回合的超时毫秒数，使用正整数。省略时使用部署默认值。 |
-| `eventId`、`attempt` | 可选。`eventId` 标识同一会话中的一条逻辑请求，每轮新消息用新的 ID。网络重试可沿用原 `eventId` 和相同输入。`attempt` 默认 `1`，仅在上次运行结果为可重试失败时，递增 `attempt` 才会重新执行。已完成的重复请求返回已保存的结果，SSE 不重放增量。 |
-
-同一会话连续调用时复用 `sessionId`。同一个 `sessionId` 的推理回合串行执行。`acpSessionId` 是 DSH 内部会话 ID，显式恢复历史时会用到。`cancel` 和 `close` 使用 AgentRun 的 `sessionId`。`list` 响应中 `sessions[].sessionId` 对应 `acpSessionId`。
-
-### JSON 调用示例
+`project_dir` 可以选择部署工作区内的目录。同一会话使用该目录的实际路径，续聊省略 `project_dir` 时沿用已有目录。
 
 ```bash
-BASE_URL='http://127.0.0.1:18092'
-SESSION_ID='agentrun-demo-001'
-
-curl -sS "$BASE_URL/invocations" \
-  -H 'Content-Type: application/json' \
+curl -NsS "$BASE_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $PROTOCOL_TOKEN" \
   -H "X-Hw-Agentarts-Session-Id: $SESSION_ID" \
-  -d '{"prompt":"请记住本轮的联调代号是 Atlas。","stream":false}'
+  -H "Content-Type: application/json" \
+  -d '{"query":"总结这次讨论"}'
 ```
 
-成功返回 HTTP `200`，响应头包含 `X-Hw-Agentarts-Session-Id`。正文读取 `output`，兼容字段 `result` 的值与 `output` 相同。
+客户端按 SSE 的 `event` 字段处理文本、工具、状态和终态。Adapter 将 DSH 已确认的正文分段发送为 `chat.delta`，以
+`chat.final` 标记成功结束。DSH 只在轮次末尾确认正文时，正文也在轮次末尾分段发送。
+
+收到 `chat.ask_user_question` 时，本次 SSE 正常结束。
+持有同一个会话头，取该问题的 `request_id` 和 `source`，再发起一次 `completions`。下面的选项文本要使用实际返回的值。
 
 ```json
 {
-  "output": "好的，本轮的联调代号是 Atlas。",
-  "result": "好的，本轮的联调代号是 Atlas。",
-  "stopReason": "end_turn",
-  "sessionId": "agentrun-demo-001",
-  "acpSessionId": "a13dbce2-7626-4dff-887a-d8c0ba2619f6",
-  "cwd": "/workspace",
-  "thought": ""
+  "request_id": "<问题事件中的 request_id>",
+  "source": "permission_interrupt",
+  "status": "answered",
+  "answers": [{ "selected_options": ["Reject"] }]
 }
 ```
 
-### SSE 续聊示例
+## 控制和读历史
 
-```bash
-curl -NsS "$BASE_URL/invocations" \
-  -H 'Content-Type: application/json' \
-  -H "X-Hw-Agentarts-Session-Id: $SESSION_ID" \
-  -d '{"action":"prompt","prompt":"刚才的联调代号是什么？","stream":true}'
-```
+使用同一会话头向 `POST /v1/chat/interrupt` 发送 `{"intent":"cancel"}`。成功取消时，仍在读取的原 SSE
+以 `chat.interrupt_result` 收尾。控制结果的 `ok` 表示执行是否真的取消。
 
-响应为 `text/event-stream`。每帧以 `data:` 携带一个 JSON 对象，帧间用空行分隔。客户端按 JSON 的 `type` 分发事件。
+`GET /v1/chat/history?page_idx=N` 按会话从新到旧返回消息，每页 50 条。末帧的
+`status: "done"` 标记本页结束，`total_pages` 用于判断是否继续查询。
 
-| `type` | 客户端处理 |
-| --- | --- |
-| `session_ready` | 读取 `sessionId`、`acpSessionId`、`cwd` 和 `reused`。后续如需恢复历史，保存前面三个字段。 |
-| `text_delta` | 增量展示时消费 `channel: "message"` 的 `delta`。 |
-| `text_correction` | 用该帧的 `text` 更新对应消息。 |
-| `run_finished` | 成功终止帧。用 `output` 作为最终答复，并读取 `stopReason`。 |
-| `error` | 失败终止帧。读取 `code`、`message`，以及存在时的 `statusCode`。 |
+## 事件与轮次控制
 
-客户端可忽略暂未消费的事件。SSE 建立后，HTTP `200` 只表示流已打开。连接断开且未收到终止帧时，按结果未知处理。
+新轮次可以用 `skills` 选择当前工作区已配置、允许用户调用的技能。
+Managed Chat 可接收工具权限审批、Agent 反问和操作确认。同一轮内每次问题都有独立的恢复 ID，
+回答时使用最新问题的 `data.request_id` 和 `source`。问题帧的 SSE `id` 与恢复后普通事件的
+`data.request_id` 仍关联原轮次。`web.response` 是网关确认帧，直连容器时从首个业务事件开始读取。
 
-## 3. 中断回合、关闭会话与恢复
+- 发出 `pause` 后，当前模型调用和该步骤的工具先收尾。收到 `chat.invocation_paused` 后，原 SSE 仍连接并继续心跳。
+  用同一会话调用 `resume` 后，继续从原 SSE 读事件。
+- `supplement` 结束当前执行，原流发出 `chat.interrupt_result` 后关闭，并保存当前 Todo。
+  随后用同一会话调用 `completions`，在 `query` 中传入补充内容。新轮次读取原会话上下文和保留的 Todo。
+- `cancel` 关闭原流并清除当前 Todo。工具审批期间使用原有回答入口，或用 `cancel` 结束当前轮次。
+- DSH 提供模型用量时，发送 `chat.usage_metadata` 和 `chat.usage_summary` 并写入分页历史。
+  缓存、推理用量等可选字段取自 DSH 提供的计数。
 
-### 中断当前回合
+历史读取本协议记录的消息。旧协议的会话记录需要有可信的身份与会话绑定后才能迁入。
 
-原推理仍在执行时，在另一条 HTTP 请求中发送 `cancel`，并使用相同的 `sessionId`。
+A2A 和 AG-UI 继续使用原生协议。同一个宿主端口处理 Agent Card、`/a2a`、`/a2a/rest` 和 `/ag-ui`。
+托管 A2A 的 `AGENTARTS_PROTOCOL_PUBLIC_ORIGIN` 填写包含运行时 `/invocations` 前缀的公网基址。
 
-```bash
-curl -sS "$BASE_URL/invocations" \
-  -H 'Content-Type: application/json' \
-  -H "X-Hw-Agentarts-Session-Id: $SESSION_ID" \
-  -d '{"action":"cancel"}'
-```
-
-HTTP `200` 返回 `{"cancelled":true,"sessionId":"agentrun-demo-001"}` 表示 Adapter 已向正在执行的回合发出取消请求。`cancelled: false` 表示当时未找到可取消的回合。以原请求的终止结果为准，取消成功时 SSE 返回 `type: "error"`、`code: "cancelled"`，JSON 调用返回 HTTP `499`。取消只针对当时正在执行的回合，排队的请求需要由调用方单独处理。服务满载时，取消请求也可能收到 `503`。
-
-通常可以用原 `sessionId` 继续对话。如果 DSH 未及时响应取消，Adapter 可能关闭该会话来清理执行，之后可按下面的方式尝试恢复。
-
-### 关闭会话与恢复历史
-
-```bash
-curl -sS "$BASE_URL/invocations" \
-  -H 'Content-Type: application/json' \
-  -H "X-Hw-Agentarts-Session-Id: $SESSION_ID" \
-  -d '{"action":"close"}'
-```
-
-HTTP `200` 返回 `{"closed":true,"sessionId":"agentrun-demo-001"}` 表示已关闭 Adapter 当前持有的会话并移除运行时映射。`closed: false` 表示当前 Adapter 实例找不到该会话。
-
-关闭会话不会删除 DSH 的持久化历史。如果要接回可恢复的历史，在推理请求里带上此前保存的 `acpSessionId` 和原 `cwd`。映射已释放时，仅用原 `sessionId` 发起推理会创建新的 DSH 会话。需要释放 AgentArts 托管沙箱时，使用平台的 `StopRuntimeSession`。交互式 Shell 或 PTY 不在 `/invocations` 的能力范围内。[AgentArts StopRuntimeSession](https://support.huaweicloud.com/api-agentarts/StopRuntimeSession.html)
-
-## 4. 错误与联调检查
-
-| HTTP 状态 | 常见情况 |
-| --- | --- |
-| `400` | JSON 非法、缺少必填字段、`timeoutMs` 非法或 `action` 不受支持。 |
-| `401` | 部署凭据尚待初始化，当前推理请求缺少工作负载令牌。 |
-| `404` | 要恢复的历史不可用，或配置操作找不到会话。 |
-| `409` | 会话工作目录冲突、恢复目标已在使用，或 `eventId` 与原输入冲突、原请求仍在处理中。 |
-| `499` | 回合被取消。对于已经开始的 SSE，用 `error` 帧里的 `cancelled` 判断。 |
-| `502` / `504` | DSH 或凭据服务调用失败或超时。 |
-| `503` | 服务并发已满、会话排队超时，或部署凭据初始化前调用了 `list`。 |
-
-Adapter 业务错误通常返回 `{"error":{"code":"…","message":"…"}}`。SDK 在 JSON 解析失败或并发已满时可能返回字符串形式的 `error`。已建立的 SSE 通过 `error` 帧报告执行失败。
-
-联调时先用 `GET /ping` 看服务健康状态，再发起一次 JSON 推理，随后用相同会话 ID 发起 SSE 续聊。另开请求验证 `cancel`，检查原流是否收到 `cancelled`。最后调用 `close`，确认会话已经关闭。`/ping` 检查服务整体健康状态，单次推理结果以 JSON 响应或 SSE 终止帧为准。
+- [A2A 网关接口](../plugins/dsh-agentarts-a2a/managedagent-a2a-dataplane-api.yaml)
+- [AG-UI 网关接口](../plugins/dsh-agentarts-agui/managedagent-agui-dataplane-api.yaml)

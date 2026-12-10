@@ -1,7 +1,7 @@
 import { AgentArtsRuntimeApp } from '@huaweicloud/agentarts-sdk'
 
-import { createInvocationHandler } from './invocation-handler.js'
-import { AcpRuntime } from './runtime.js'
+import { createInvocationHandler } from './legacy-invocation.js'
+import type { AcpRuntime } from '../../src/runtime.js'
 
 export interface RuntimeAppOptions {
     maxConcurrency?: number

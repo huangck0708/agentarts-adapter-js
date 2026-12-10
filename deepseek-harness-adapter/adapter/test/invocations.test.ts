@@ -1,7 +1,7 @@
 import type { Server } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Scheduler } from '../src/scheduler/index.js'
-import { createApp } from '../src/main.js'
+import { createApp } from './headless-app.js'
 import { SESSION_HEADER } from '../src/types.js'
 import { fakeSpec, listen } from './helpers.js'
 

@@ -1,8 +1,8 @@
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { PermissionBroker, permissionOutcome } from '../src/permission.js'
+import { InteractivePermissions, PermissionBroker, permissionOutcome } from '../src/permission.js'
 import type { PermissionConfig } from '../src/types.js'
 
 const servers: Array<ReturnType<typeof createServer>> = []
@@ -80,6 +80,19 @@ const request = {
         { optionId: 'always', kind: 'allow_always' },
     ],
 }
+
+it('cancels an unanswered interactive permission when its deadline expires', async () => {
+    vi.useFakeTimers()
+    try {
+        const permissions = new InteractivePermissions()
+        const decision = permissions.wait(request, Date.now() + 100, new AbortController().signal)
+        await vi.advanceTimersByTimeAsync(100)
+        expect(await decision).toMatchObject({ decision: 'cancel', optionId: null })
+        expect(permissions.answer(request.requestId, 'once')).toBe(false)
+    } finally {
+        vi.useRealTimers()
+    }
+})
 
 function broker(overrides: Partial<PermissionConfig> = {}): PermissionBroker {
     return new PermissionBroker({

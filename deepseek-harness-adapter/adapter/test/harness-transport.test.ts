@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { JsonResponse, StreamingResponse } from '@huaweicloud/agentarts-sdk/sdk/runtime'
 
 import { DshRunner } from '../src/dsh.js'
-import { decodeRequest, harnessInvocation } from '../src/handlers/harness-http.js'
+import { decodeRequest, harnessInvocation } from './fixtures/legacy-harness-http.js'
 import { wsRounds } from '../src/handlers/harness-ws.js'
 import type { HarnessEvent, HarnessResult, HarnessRunner, HarnessTurn } from '../src/runner.js'
 import { SESSION_HEADER } from '../src/types.js'

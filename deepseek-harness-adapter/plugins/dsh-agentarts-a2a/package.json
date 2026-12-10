@@ -16,6 +16,7 @@
   "files": [
     "dist",
     "cordis.patch.yml",
+    "managedagent-a2a-dataplane-api.yaml",
     "README.md"
   ],
   "engines": {
@@ -30,14 +31,14 @@
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@huaweicloud/agentarts-protocol-a2a": "0.0.9"
+    "@huaweicloud/agentarts-protocol-a2a": "0.0.11"
   },
   "peerDependencies": {
-    "@huaweicloud/agentarts-sdk": "0.0.9"
+    "@huaweicloud/agentarts-sdk": "0.0.11"
   },
   "devDependencies": {
     "@agentarts/harness-dsh-shared": "workspace:*",
-    "@huaweicloud/agentarts-sdk": "0.0.9",
+    "@huaweicloud/agentarts-sdk": "0.0.11",
     "@types/node": "^24.0.0",
     "typescript": "^5.6.0"
   }

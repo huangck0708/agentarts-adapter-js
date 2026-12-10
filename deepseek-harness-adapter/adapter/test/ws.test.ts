@@ -6,7 +6,7 @@ import WebSocket from 'ws'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Scheduler } from '../src/scheduler/index.js'
 import type { RoundHandle } from '../src/scheduler/run.js'
-import { createApp } from '../src/main.js'
+import { createApp } from './headless-app.js'
 import { fakeSpec, listen as startApp } from './helpers.js'
 
 let server: Server | null = null

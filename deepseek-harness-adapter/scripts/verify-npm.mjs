@@ -12,7 +12,7 @@ const dshCli = process.argv[3]
 assert.ok(archive, 'Usage: node scripts/verify-npm.mjs <tarball> [path/to/dsh/lib/bin.js]')
 const directory = mkdtempSync(join(tmpdir(), 'agentarts-npm-'))
 const options = { cwd: directory }
-const env = { ...process.env, DSH_HOME: join(directory, 'dsh'), DSH_AGENT_CWD: directory }
+const env = { ...process.env, DSH_HOME: join(directory, 'dsh'), DSH_AGENT_CWD: directory, AGENTRUN_DIR: directory }
 let server
 let exited
 try {
@@ -69,6 +69,7 @@ try {
             AGENT_RUNTIME_TYPE: 'DSH',
             AGENT_SERVER_HOST: '127.0.0.1',
             AGENT_SERVER_PORT: String(port),
+            AGENTARTS_PROTOCOL_TOKEN: 'npm-smoke-token-with-32-bytes-minimum',
             DSH_ACP_COMMAND: process.execPath,
             DSH_ACP_ARGS: `"${join(workspace, 'runtime/test/fixtures/fake-acp.mjs')}"`,
         },
@@ -89,16 +90,18 @@ try {
         if (!ready) await delay(150)
     }
     assert.ok(ready, 'Installed adapter did not become ready')
-    const invocation = await fetch(`${url}/invocations`, {
+    const invocation = await fetch(`${url}/v1/chat/completions`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ prompt: 'Hello from the installed tarball', stream: false }),
+        headers: { 'content-type': 'application/json', 'x-hw-agentarts-session-id': 'npm-smoke',
+            authorization: 'Bearer npm-smoke-token-with-32-bytes-minimum' },
+        body: JSON.stringify({ query: 'Hello from the installed tarball' }),
         signal: AbortSignal.timeout(10_000),
     })
-    const body = await invocation.json()
-    assert.ok(invocation.ok, JSON.stringify(body))
-    assert.equal(body.output, 'Hello')
-    console.log('Installed tarball, profile plugins and ACP invocation verified')
+    const body = await invocation.text()
+    assert.ok(invocation.ok, body)
+    assert.match(body, /event: chat.final/)
+    assert.equal((await fetch(`${url}/invocations`, { method: 'POST', body: '{' })).status, 404)
+    console.log('Installed tarball, profile plugins and Managed Chat verified')
 } finally {
     if (server && server.exitCode === null && server.signalCode === null) {
         server.kill()

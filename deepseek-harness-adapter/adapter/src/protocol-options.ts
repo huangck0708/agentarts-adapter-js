@@ -3,16 +3,20 @@ import { FileProtocolStorage, type ProtocolAuthenticator } from '@huaweicloud/ag
 import type { ExecuteProtocolTurn } from '@agentarts/harness-dsh-shared'
 import type { HarnessEvent, HarnessRunner } from './runner.js'
 
-export function createProtocolOptions(runner: HarnessRunner, env: NodeJS.ProcessEnv) {
+export function createProtocolAuthenticator(env: NodeJS.ProcessEnv): ProtocolAuthenticator {
     const token = env.AGENTARTS_PROTOCOL_TOKEN
-    if (!token) throw new Error('AGENTARTS_PROTOCOL_TOKEN is required for protocol configuration')
+    if (!token) return () => null
     if (Buffer.byteLength(token) < 32) throw new Error('AGENTARTS_PROTOCOL_TOKEN must contain at least 32 bytes')
     const expected = Buffer.from('Bearer ' + token)
-    const authenticate: ProtocolAuthenticator = ({ headers }) => {
+    return ({ headers }) => {
         const value = Buffer.from(typeof headers.authorization === 'string' ? headers.authorization : '')
         return value.length === expected.length && timingSafeEqual(value, expected)
             ? { tenantId: 'deployment', subject: 'protocol-client' } : null
     }
+}
+
+export function createProtocolOptions(runner: HarnessRunner, env: NodeJS.ProcessEnv) {
+    const authenticate = createProtocolAuthenticator(env)
     const key = env.AGENTARTS_PROTOCOL_STORAGE_KEY
     if (key !== undefined && !/^[\da-f]{64}$/i.test(key)) throw new Error('Invalid AGENTARTS_PROTOCOL_STORAGE_KEY')
     const storage = new FileProtocolStorage(env.AGENTARTS_PROTOCOL_STORAGE_DIR ?? '.agentarts-protocol',
