@@ -77,7 +77,7 @@ describe('resolveCredentials', () => {
     expect(provider.calls).toEqual(['memory-provider']);
   });
 
-  it('resolves no provider calls when everything is inline or absent', async () => {
+  it('resolves no provider call when every credential is inline', async () => {
     const config = configWith({
       model_config: { name: 'm', api_key: 'inline' },
       memory_config: { id: 'space-1', api_key: 'inline-memory' },

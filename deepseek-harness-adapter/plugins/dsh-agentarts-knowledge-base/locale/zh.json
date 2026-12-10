@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "知识库检索",
+    "description": "注册一个 knowledge_query 工具，模型按 knowledge_base 参数选择平台下发的知识库并检索。支持自然语言查询、相似度过滤、重排序。平台清单经 DSH_KNOWLEDGE_BASE_CONFIG 下发，签名凭据取自 AgentArts SDK 凭据链（与 dsh-skill-obs 相同）。关闭本插件后不再注册知识库工具，不影响 DSH 会话。",
+    "detail": "docs/DETAIL.md"
+  }
+}

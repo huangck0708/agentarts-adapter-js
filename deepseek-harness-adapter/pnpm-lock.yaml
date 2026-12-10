@@ -140,6 +140,12 @@ importers:
         specifier: 0.0.11
         version: 0.0.11(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0)(zod@4.6.7)
 
+  plugins/dsh-agentarts-knowledge-base:
+    dependencies:
+      '@huaweicloud/agentarts-sdk':
+        specifier: 0.0.11
+        version: 0.0.11(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0)(zod@4.6.7)
+
   plugins/dsh-agentarts-memory: {}
 
   plugins/dsh-agentarts-session-checkpoint-policy:

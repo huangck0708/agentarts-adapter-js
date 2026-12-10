@@ -40,6 +40,16 @@ const DEFAULT_MODEL = 'deepseek-flash';
 const DEFAULT_TIMEOUT_MS = 300_000;
 const FORBIDDEN_SET_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 
+/** The knowledge base plugin's variables that reach the child process when the deployment exports them. */
+export const KNOWLEDGE_BASE_CHILD_ENV: readonly string[] = [
+  'DSH_KNOWLEDGE_BASE_CONFIG', 'DSH_KNOWLEDGE_BASE_ENABLED', 'DSH_KNOWLEDGE_BASE_TIMEOUT_MS',
+];
+
+/** Environment values that hold JSON and are redacted field by field. */
+const JSON_ENV: readonly string[] = [
+  AGENT_METADATA_ENV, AGENT_METADATA_ALIAS_ENV, 'DSH_KNOWLEDGE_BASE_CONFIG',
+];
+
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -375,7 +385,8 @@ export function buildChildEnv(
       value !== undefined &&
       (DATALAKE_CHILD_ENV_PATTERN.test(key) ||
         MCP_URL_ENV_PATTERN.test(key) ||
-        BROWSER_CHILD_ENV_PATTERN.test(key))
+        BROWSER_CHILD_ENV_PATTERN.test(key) ||
+        KNOWLEDGE_BASE_CHILD_ENV.includes(key))
     ) {
       env[key] = value;
     }
@@ -411,6 +422,12 @@ export function buildChildEnv(
       parentEnv['HUAWEICLOUD_REGION'] ??
       parentEnv['OS_REGION_NAME'] ??
       'cn-southwest-2';
+  }
+  // dsh-agentarts-knowledge-base：平台下发的知识库清单，原样转发，由插件按
+  // agent_metadata.knowledge_config 的格式解析；部署侧导出的同名变量优先。
+  const knowledgeConfig = config.metadata['knowledge_config'];
+  if (Array.isArray(knowledgeConfig) && knowledgeConfig.length > 0 && env['DSH_KNOWLEDGE_BASE_CONFIG'] === undefined) {
+    env['DSH_KNOWLEDGE_BASE_CONFIG'] = JSON.stringify(knowledgeConfig);
   }
   // dsh-skill-obs reads agent_metadata (skills/skills_config/user_bucket) and OBS signing credentials.
   env['agent_metadata'] = JSON.stringify(config.metadata);
@@ -479,7 +496,7 @@ export function redactEnv(env: Readonly<Record<string, string>>): Record<string,
   return Object.fromEntries(
     Object.entries(env).map(([key, value]) => {
       if (sensitiveKey(key)) return [key, '<redacted>'];
-      if (key === AGENT_METADATA_ENV || key === AGENT_METADATA_ALIAS_ENV) {
+      if (JSON_ENV.includes(key)) {
         try {
           return [key, JSON.stringify(redactUnknown(JSON.parse(value)))];
         } catch {

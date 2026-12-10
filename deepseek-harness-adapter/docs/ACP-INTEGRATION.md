@@ -142,6 +142,7 @@ mcp_config[i] → { name: serverName, type: 'http', url: endpoint,
 | `@agentarts/dsh-agentarts-memory` | 记忆召回（`huawei_memory_search` 查长期记忆）、`huawei_memory_save`（存短期记忆，平台自动提取长期记忆） | acp profile bundles + vendor；env 经 `DSH_ACP_CHILD_ENV` 注入 |
 | `@agentarts/dsh-skill-obs` | 从 OBS 下载技能到 `<AGENTRUN_DIR>/skills` | 同上；`AGENTRUN_DIR` 为基目录，技能落 `<dir>/skills` |
 | `@agentarts/dsh-agentarts-browser` | 驱动 AgentArts 浏览器沙箱（`agentarts_browser`）并管理资源/profile（`agentarts_browser_admin`） | acp profile bundles + vendor（依赖 `@huaweicloud/agentarts-sdk`）；env 经 `BROWSER_CHILD_ENV_PATTERN` 白名单透传，配了 `DSH_AGENTARTS_BROWSER_NAME` 才激活 |
+| `@agentarts/dsh-agentarts-knowledge-base` | 检索 AgentArts 知识库（一个 `knowledge_query` 工具，参数 `knowledge_base` 指定知识库） | acp profile bundles + vendor；平台下发的 `knowledge_config` 清单经 `DSH_KNOWLEDGE_BASE_CONFIG` 原样透传子进程，插件按同一格式解析；签名凭据取自 AgentArts SDK 凭据链（与 `dsh-skill-obs` 相同），在运行时里来自元数据服务，无需适配器下发 |
 | `agentarts-instrumentation-dsh` | 采集 DSH trace/metric 上报 AgentArts APM/AOM | acp profile bundles + vendor；APM/AOM 配置优先走环境变量（`INSTRUMENTATION_ENV`，大写输入归一化为插件小写键）经白名单透传子进程 |
 
 **vendor 依赖落地**（`materializeHostPlugins` + `installProfileDependencies`）保留：插件依赖（`esdk-obs-nodejs`、`fflate`、`@huaweicloud/agentarts-sdk`）必须安装才能运行，且**依赖指纹未变时跳过重复安装**。`agentarts-instrumentation-dsh` 为单文件 bundle，无运行时依赖。

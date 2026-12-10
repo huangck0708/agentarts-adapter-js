@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Knowledge base search",
+    "description": "Registers one knowledge_query tool; the model picks a platform-provided knowledge base through the knowledge_base argument. Supports natural language queries, similarity filtering, and reranking. The platform list arrives through DSH_KNOWLEDGE_BASE_CONFIG; signing credentials come from the AgentArts SDK credential chain, as for dsh-skill-obs. Disabling this plugin unregisters the knowledge base tool; DSH sessions are unaffected.",
+    "detail": "docs/DETAIL.md"
+  }
+}

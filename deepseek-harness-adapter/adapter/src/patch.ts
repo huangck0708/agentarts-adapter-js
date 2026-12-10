@@ -69,6 +69,8 @@ export function renderPatch(
     { id: 'llm-pi-ai', disabled: false },
     // The observation bundle is always mounted; it self-disables without otel config.
     { id: 'agentarts-instrumentation-dsh', disabled: false },
+    // The knowledge base bundle is always mounted; it self-disables without its own configuration.
+    { id: 'dsh-agentarts-knowledge-base', disabled: false },
   ];
   if (config.memory !== undefined) {
     expected.push({ id: 'dsh-agentarts-memory', disabled: false });
@@ -163,6 +165,13 @@ const HOST_PLUGINS: readonly HostPlugin[] = [
     vendor: 'vendor/dsh-agentarts-browser',
     source: '../../plugins/dsh-agentarts-browser/',
     // The SDK browser client is a runtime dependency of this bundle.
+    withDependencies: true,
+  },
+  {
+    package: '@agentarts/dsh-agentarts-knowledge-base',
+    vendor: 'vendor/dsh-agentarts-knowledge-base',
+    source: '../../plugins/dsh-agentarts-knowledge-base/',
+    // The AgentArts SDK credential chain and signer are runtime dependencies of this bundle.
     withDependencies: true,
   },
   {

@@ -12,6 +12,7 @@
 | `dsh-skill-obs/` | `@agentarts/dsh-skill-obs` | OBS 技能 Provider：`skills_config` 元数据目录与按需下载，兼容旧版全量下载 |
 | `dsh-agentarts-tool-policy/` | `@agentarts/dsh-agentarts-tool-policy` | 按 `allowed_tools` 收窄可见工具 |
 | `dsh-agentarts-browser/` | `@agentarts/dsh-agentarts-browser` | AgentArts 浏览器沙箱：会话驱动、页面操作、截图、资源/profile 管理 |
+| `dsh-agentarts-knowledge-base/` | `@agentarts/dsh-agentarts-knowledge-base` | AgentArts 知识库检索：`knowledge_query` 工具，按语义相似度检索文档片段 |
 | `agentarts-instrumentation-dsh/` | `agentarts-instrumentation-dsh` | AgentArts 可观测（APM/AOM）；vendor 自上游 release，env 优先配置 |
 | [dsh-agentarts-assistant-stream/](dsh-agentarts-assistant-stream/README.md) | `@agentarts/dsh-agentarts-assistant-stream` | ACP 与 Headless 的实时助手预览 |
 | [dsh-agentarts-task-optimizer/](dsh-agentarts-task-optimizer/README.md) | `@agentarts/dsh-agentarts-task-optimizer` | 按模型能力筛选工具，可选批处理提示 |

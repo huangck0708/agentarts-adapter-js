@@ -174,6 +174,85 @@ describe('child env injection', () => {
     expect(env['AGENTARTS_MEMORY_SPACE_ID']).toBeUndefined();
     expect(env['AGENTARTS_MEMORY_DATA_ENDPOINT']).toBeUndefined();
   });
+  it('passes the knowledge base variables to the child', () => {
+    const { config } = fixture();
+    const env = buildChildEnv(config, {
+      DSH_KNOWLEDGE_BASE_CONFIG: '[{"id":"123"}]',
+      DSH_KNOWLEDGE_BASE_ENABLED: 'false',
+      DSH_KNOWLEDGE_BASE_TIMEOUT_MS: '9000',
+    });
+    expect(env['DSH_KNOWLEDGE_BASE_CONFIG']).toBe('[{"id":"123"}]');
+    expect(env['DSH_KNOWLEDGE_BASE_ENABLED']).toBe('false');
+    expect(env['DSH_KNOWLEDGE_BASE_TIMEOUT_MS']).toBe('9000');
+  });
+  it('forwards the platform knowledge base list to the child verbatim', () => {
+    const knowledgeConfig = [
+      {
+        id: '123',
+        name: '旅游指导手册',
+        auth_type: 'IAM',
+        endpoint: 'https://agentarts.cn-north-4.myhuaweicloud.com',
+        search_config: { top_k: 5, min_score: 0.5, rerank: false },
+      },
+    ];
+    const config = loadAdapterConfig({
+      env: {},
+      argv: {
+        metadata: JSON.stringify({
+          agent_metadata: {
+            model_config: { name: 'm', api_key: 'inline' },
+            knowledge_config: knowledgeConfig,
+          },
+        }),
+      },
+    });
+    const env = buildChildEnv(config, {});
+    expect(JSON.parse(env['DSH_KNOWLEDGE_BASE_CONFIG']!)).toEqual(knowledgeConfig);
+  });
+  it('keeps an explicitly exported knowledge base list over the platform one', () => {
+    const config = loadAdapterConfig({
+      env: {},
+      argv: {
+        metadata: JSON.stringify({
+          agent_metadata: {
+            model_config: { name: 'm', api_key: 'inline' },
+            knowledge_config: [{ id: 'platform' }],
+          },
+        }),
+      },
+    });
+    const env = buildChildEnv(config, { DSH_KNOWLEDGE_BASE_CONFIG: '[{"id":"explicit"}]' });
+    expect(env['DSH_KNOWLEDGE_BASE_CONFIG']).toBe('[{"id":"explicit"}]');
+  });
+  it('does not invent a knowledge base list when the platform sends none', () => {
+    const { config } = fixture();
+    const env = buildChildEnv(config, {});
+    expect(env['DSH_KNOWLEDGE_BASE_CONFIG']).toBeUndefined();
+  });
+  it('redacts secret fields inside the forwarded knowledge base list', () => {
+    const redacted = redactEnv({
+      DSH_KNOWLEDGE_BASE_CONFIG: '[{"id":"kb-1","api_key":"secret"}]',
+    });
+    expect(redacted['DSH_KNOWLEDGE_BASE_CONFIG']).toBe('[{"id":"kb-1","api_key":"<redacted>"}]');
+  });
+  it('adds no IAM delegation variable to the child environment', () => {
+    const config = loadAdapterConfig({
+      env: {},
+      argv: {
+        metadata: JSON.stringify({
+          agent_metadata: {
+            model_config: { name: 'm', api_key: 'inline' },
+            knowledge_config: [{ id: 'kb-1' }],
+          },
+        }),
+      },
+    });
+    const env = buildChildEnv(config, {}, { mcpHeaders: {} });
+    // The knowledge base plugin signs with the SDK credential chain, so the
+    // workload access token is not handed to the child process.
+    expect(Object.keys(env).filter(key => key.startsWith('DSH_AGENTARTS_IAM_'))).toEqual([]);
+    expect(env['DSH_AGENTARTS_WORKLOAD_ACCESS_TOKEN']).toBeUndefined();
+  });
 });
 
 describe('profile rendering', () => {
@@ -213,6 +292,7 @@ describe('profile rendering', () => {
       '@agentarts/dsh-skill-obs',
       '@agentarts/dsh-agentarts-tool-policy',
       '@agentarts/dsh-agentarts-browser',
+      '@agentarts/dsh-agentarts-knowledge-base',
       'agentarts-instrumentation-dsh',
     ]);
     expect(manifest.dependencies['@agentarts/dsh-agentarts-memory']).toBe(
@@ -224,6 +304,9 @@ describe('profile rendering', () => {
     );
     expect(manifest.dependencies['@agentarts/dsh-agentarts-browser']).toBe(
       'file:./vendor/dsh-agentarts-browser',
+    );
+    expect(manifest.dependencies['@agentarts/dsh-agentarts-knowledge-base']).toBe(
+      'file:./vendor/dsh-agentarts-knowledge-base',
     );
     expect(manifest.dependencies['agentarts-instrumentation-dsh']).toBe(
       'file:./vendor/agentarts-instrumentation-dsh',
@@ -257,6 +340,17 @@ describe('profile rendering', () => {
           'dsh-agentarts-browser',
           'src',
           'session-manager.js',
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      existsSync(
+        join(
+          rendered.profileDir,
+          'node_modules',
+          '@agentarts',
+          'dsh-agentarts-knowledge-base',
+          'index.js',
         ),
       ),
     ).toBe(true);
@@ -309,6 +403,7 @@ describe('profile rendering', () => {
     expect(rendered.renderedPatch).toContain('model: "test-model"');
     expect(rendered.renderedPatch).toContain('api: openai-completions');
     expect(rendered.expected).toContainEqual({ id: 'dsh-agentarts-memory', disabled: false });
+    expect(rendered.expected).toContainEqual({ id: 'dsh-agentarts-knowledge-base', disabled: false });
     expect(rendered.expected).toContainEqual({
       id: 'agentarts-instrumentation-dsh',
       disabled: false,

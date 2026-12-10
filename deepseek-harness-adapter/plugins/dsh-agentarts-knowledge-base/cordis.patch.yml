@@ -1,0 +1,35 @@
+# dsh-agentarts-knowledge-base bundle layer.
+#
+# The platform publishes the knowledge bases in agent_metadata.knowledge_config
+# and the Adapter forwards them as DSH_KNOWLEDGE_BASE_CONFIG (a JSON array):
+#
+#   [{ "id": "123", "name": "旅游指导手册", "auth_type": "IAM",
+#      "endpoint": "https://agentarts.cn-north-4.myhuaweicloud.com",
+#      "search_config": { "top_k": 5, "min_score": 0.5, "rerank": false } }]
+#
+# The row below is the local-run fallback: its `knowledgeBases` entries use the
+# platform shape, and the environment wins whenever it is set.
+#
+# Environment variables:
+#   DSH_KNOWLEDGE_BASE_ENABLED     (optional; true/false, default true)
+#   DSH_KNOWLEDGE_BASE_CONFIG      (needed for the tool to be registered; the platform's knowledge base list, JSON)
+#   DSH_KNOWLEDGE_BASE_TIMEOUT_MS  (optional; milliseconds, clamped to 100-120000, default 15000)
+#
+# Signing credentials are not configured here: like dsh-skill-obs, the plugin
+# takes them from the AgentArts SDK credential chain (the HUAWEICLOUD_SDK_*
+# environment variables, the local credentials file, or the runtime metadata
+# service).
+#
+# Inserts one Host plugin row. The master switch can turn the plugin off
+# completely without uninstalling it:
+#
+#   enabled: false          -> the whole plugin is inert (no tool, no prompt section)
+#
+# You can also flip the single row off in Plugins instead of editing this file.
+- insert:
+    - id: dsh-agentarts-knowledge-base
+      name: '@agentarts/dsh-agentarts-knowledge-base'
+      config:
+        enabled: true                   # fallback: $DSH_KNOWLEDGE_BASE_ENABLED
+        timeoutMs: 15000                # fallback: $DSH_KNOWLEDGE_BASE_TIMEOUT_MS
+        knowledgeBases: []              # fallback: $DSH_KNOWLEDGE_BASE_CONFIG

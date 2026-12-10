@@ -88,6 +88,22 @@ it('times out a credential provider without waiting for an uninterruptible reque
     expect(resolveApiKey).toHaveBeenCalledTimes(1)
 })
 
+it('needs no workload access token for a knowledge base only deployment', async () => {
+    const resolveApiKey = vi.fn(async (provider: string) => provider + '-key')
+    const config = await loadHostedDshConfig({
+        agent_metadata: JSON.stringify({
+            agent_metadata: {
+                model_config: { name: 'inline-model', api_key: 'inline-key' },
+                knowledge_config: [{ id: 'kb-1' }],
+            },
+        }),
+    }, { resolveApiKey })
+    // The knowledge base plugin signs with the SDK credential chain, so the
+    // request-scoped step has nothing to do.
+    expect(config.prepareCredentials).toBeUndefined()
+    expect(resolveApiKey).not.toHaveBeenCalled()
+})
+
 it('identifies malformed ACP child env before resolving hosted credentials', async () => {
     const resolveApiKey = vi.fn()
     await expect(loadHostedDshConfig({

@@ -22,7 +22,9 @@ describe('parseFrame', () => {
 
     it('空行与纯空白返回 empty', () => {
         expect(parseFrame('')).toEqual({ ok: false, reason: 'empty', line: '' })
-        expect(parseFrame('   ').reason).toBe('empty')
+        const blank = parseFrame('   ')
+        expect(blank.ok).toBe(false)
+        if (!blank.ok) expect(blank.reason).toBe('empty')
     })
 
     it('非法 JSON 返回 invalid', () => {

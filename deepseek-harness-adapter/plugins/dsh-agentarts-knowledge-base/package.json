@@ -1,0 +1,48 @@
+{
+  "name": "@agentarts/dsh-agentarts-knowledge-base",
+  "version": "0.1.0",
+  "description": "Huawei Cloud AgentArts Knowledge Base for DeepSeek Harness: semantic search over the knowledge base control plane, signed with AK/SK from the AgentArts SDK credential chain. No build step.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "knowledge-base",
+    "agentarts",
+    "huaweicloud",
+    "rag"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node --check index.js && node --check src/config.js && node --check src/iam-auth.js && node --check src/gateway.js && node --check src/tools.js && node --check src/log.js",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "dependencies": {
+    "@huaweicloud/agentarts-sdk": "0.0.11"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
