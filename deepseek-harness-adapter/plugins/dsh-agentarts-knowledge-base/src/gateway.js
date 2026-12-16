@@ -1,5 +1,5 @@
 /**
- * The AgentArts knowledge base control-plane client.
+ * The AgentArts knowledge base data-plane client.
  *
  * Wire format:
  *
@@ -23,7 +23,7 @@ import { IamAuthError } from './iam-auth.js'
  * | --- | --- |
  * | `auth` | no signing credentials are available, or the SDK cannot be loaded |
  * | `timeout` | the call exceeded its deadline |
- * | `http` | the control plane answered with a status other than 2xx |
+ * | `http` | the data plane answered with a status other than 2xx |
  * | `network` | the request could not be completed |
  * | `protocol` | a 2xx answer that is not a search response |
  *
@@ -277,7 +277,6 @@ export class KnowledgeBaseGateway {
         url,
         region: this.#knowledgeBase.region,
         headers: { 'content-type': 'application/json' },
-        body,
       }, signal), signal)
     } catch (error) {
       const aborted = abortFailure(signal, timeout, options.label, timeoutMs)
@@ -288,7 +287,7 @@ export class KnowledgeBaseGateway {
 
     let response
     try {
-      // The endpoint addresses the control plane directly; a redirect would
+      // The endpoint addresses the data plane directly; a redirect would
       // forward the signed request to another host.
       response = await fetch(url, { method, headers, body, signal, redirect: 'error' })
     } catch (error) {

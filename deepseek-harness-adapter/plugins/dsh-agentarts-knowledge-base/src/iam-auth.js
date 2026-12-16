@@ -1,7 +1,7 @@
 /**
  * The IAM authentication for the AgentArts knowledge base OpenAPI.
  *
- * The control plane is IAM-protected and accepts AK/SK signing. The signing
+ * The data plane is IAM-protected and accepts AK/SK signing. The signing
  * credentials come from the AgentArts SDK credential chain
  * (`createCredential()`): the `HUAWEICLOUD_SDK_*` environment variables,
  * `~/.huaweicloud/credentials`, or the runtime metadata service, which returns
@@ -77,11 +77,11 @@ async function loadCredentialModule() {
  * temporary ones the metadata service returns expire.
  *
  * @param {object} [options]
- * @param {() => Promise<{ak?: string, sk?: string}>} [options.credentialFactory] - credential source; defaults to the SDK credential chain
+  * @param {() => Promise<{ak?: string, sk?: string, securityToken?: string}>} [options.credentialFactory] - credential source; defaults to the SDK credential chain
  * @param {typeof loadCredentialModule} [options.loadCredentialModule] - module loader, for tests
  * @param {AbortSignal} [options.signal] - cancellation to check before starting the lookup
  * @param {{warn: (message: string) => void}} [options.log] - receives the detail when the SDK cannot be loaded
- * @returns {Promise<object>} the SDK credentials, accepted as they are by the SDK signer
+  * @returns {Promise<object>} the SDK credentials; the signer reads their ak/sk and optional securityToken
  * @throws {IamAuthError} when no credentials are available or the SDK cannot be loaded
  */
 export async function resolveCredentials(options = {}) {
@@ -132,7 +132,7 @@ export class IamAuth {
   /**
    * @param {object} [options]
    * @param {() => string} [options.newRequestId] - client request id factory, for reproducible signatures
-   * @param {() => Promise<{ak?: string, sk?: string}>} [options.credentialFactory] - credential source, for tests
+   * @param {() => Promise<{ak?: string, sk?: string, securityToken?: string}>} [options.credentialFactory] - credential source, for tests
    * @param {typeof loadCredentialModule} [options.loadCredentialModule] - module loader, for tests
    * @param {() => Promise<{createV11Signer: Function}>} [options.loadSigner] - signer loader, for tests
    * @param {{warn: (message: string) => void}} [options.log] - receives the detail when the SDK cannot be loaded
@@ -172,7 +172,13 @@ export class IamAuth {
     signal?.throwIfAborted()
     const { createV11Signer } = await loadSigner(this.#loadSigner, this.#log)
     signal?.throwIfAborted()
-    const url = new URL(request.url)
+    let url
+    try {
+      url = new URL(request.url)
+    } catch {
+      // A malformed endpoint cannot be signed; report it as a typed auth failure.
+      throw new IamAuthError(`the knowledge base endpoint is not a valid URL: ${request.url}`)
+    }
     // The SDK signs the headers it is given, so the request must send exactly
     // these: `host` and the payload marker are part of the V11 scope, and a
     // temporary credential also carries its token.
@@ -184,7 +190,9 @@ export class IamAuth {
     }
     const token = credentials.securityToken ?? credentials.security_token
     if (typeof token === 'string' && token !== '') headers['X-Security-Token'] = token
+    // The data plane signs an empty canonical query line, so the query string
+    // is not part of the signature and the signer receives no query parameters.
     return createV11Signer(credentials.ak, credentials.sk, region)
-      .sign(request.method, url.pathname, url.searchParams, headers)
+      .sign(request.method, url.pathname, null, headers)
   }
 }

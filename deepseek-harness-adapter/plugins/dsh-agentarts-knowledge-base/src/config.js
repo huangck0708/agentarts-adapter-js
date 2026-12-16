@@ -38,7 +38,7 @@ const ENV_ENABLED = 'DSH_KNOWLEDGE_BASE_ENABLED'
 const ENV_CONFIG = 'DSH_KNOWLEDGE_BASE_CONFIG'
 const ENV_TIMEOUT_MS = 'DSH_KNOWLEDGE_BASE_TIMEOUT_MS'
 
-/** The region variable the deployment agrees to set, read before the endpoint host. */
+/** Deployment-provided region variable; read before the endpoint host. */
 export const REGION_ENV = 'HUAWEICLOUD_SDK_REGION'
 
 // ── Defaults ──
@@ -138,7 +138,7 @@ function regionFromEnv(env) {
  *
  * `id` identifies the knowledge base in the request path, `name` labels it for
  * the model, `auth_type` must be `IAM` (any case), the only supported
- * authentication type, `endpoint` is the regional control-plane address, and
+ * authentication type, `endpoint` is the regional data-plane address, and
  * `search_config` carries the search defaults; out-of-range values are clamped.
  *
  * @param {unknown} raw - one entry of the knowledge base list
@@ -241,8 +241,8 @@ export function resolveConfig(raw, env = process.env) {
  *
  * Signing credentials are not checked here: like `dsh-agentarts-skill`, the plugin
  * takes them from the AgentArts SDK credential chain when a request is made. The
- * region is: the V11-HMAC-SHA256 signature covers it, and a request signed for
- * the wrong region is refused.
+ * region is checked here: the V11-HMAC-SHA256 signature covers it, and a request
+ * signed for the wrong region is refused.
  *
  * @param {object} config - resolved configuration
  * @returns {{ok: true} | {ok: false, reason: string}}

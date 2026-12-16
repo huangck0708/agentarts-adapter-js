@@ -179,6 +179,7 @@ test('the V11 signature carries the region and the signed request headers', asyn
   assert.equal(record.region, 'cn-north-4')
   assert.equal(record.method, 'POST')
   assert.equal(record.path, '/v1/core/knowledge-bases/123/search')
+  assert.equal(record.queryParams, null)
   assert.equal(record.headers.host, 'agentarts.cn-north-4.myhuaweicloud.com')
   assert.equal(record.headers['x-sdk-content-sha256'], 'UNSIGNED-PAYLOAD')
   assert.equal(record.headers['X-Security-Token'], 'STSTOKEN')
@@ -213,12 +214,24 @@ test('a request without a region is refused before any credential lookup', async
   assert.equal(source.calls.length, 0)
 })
 
+test('a malformed endpoint URL is refused as a typed auth failure', async () => {
+  const auth = new IamAuth({
+    credentialFactory: async () => CREDENTIALS,
+    loadSigner: async () => createSignerDouble(),
+  })
+
+  await assert.rejects(
+    () => auth.authorize({ ...REQUEST, url: 'not a URL' }),
+    (error) => error instanceof IamAuthError && /not a valid URL/.test(error.message),
+  )
+})
+
 test('the SDK V11 signer produces the AgentArts credential scope', async () => {
   const { createV11Signer } = await import('@huaweicloud/agentarts-sdk/sdk/utils/signer-v11')
   const signed = createV11Signer('AKIDEXAMPLE', 'SECRETEXAMPLE', 'cn-north-4').sign(
     'POST',
     '/v1/core/knowledge-bases/123/search',
-    new URLSearchParams(),
+    null,
     {
       host: 'agentarts.cn-north-4.myhuaweicloud.com',
       'content-type': 'application/json',

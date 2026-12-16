@@ -16,7 +16,7 @@
 | `id` | string | 知识库 ID，进请求路径 `knowledge_base_id` |
 | `name` | string | 名称，写进工具描述 |
 | `auth_type` | string | 鉴权类型，平台当前只支持 `IAM`（大小写不敏感） |
-| `endpoint` | string | 该 region 的控制面地址（同一 region 所有用户相同） |
+| `endpoint` | string | 该 region 的数据面地址（同一 region 所有用户相同） |
 | `search_config.top_k` | integer | 该知识库的默认返回条数（1-1000） |
 | `search_config.min_score` | number | 该知识库的默认相似度阈值（0-1） |
 | `search_config.rerank` | boolean | 该知识库是否默认开启重排序 |
@@ -62,7 +62,7 @@
 | `query` | 是 | 检索内容，1-2048 字符 |
 | `top_k` / `min_score` / `rerank` | 否 | 不填时用该知识库在平台配置的默认值 |
 
-工具描述里列出可检索的知识库（id 与名称），模型据此选择。执行时按 id 找到对应的控制面客户端，
+工具描述里列出可检索的知识库（id 与名称），模型据此选择。执行时按 id 找到对应的数据面客户端，
 并套用该知识库的搜索默认值；id 不在清单里时调用以明确的错误失败。
 
 工具列表不随知识库数量增长。

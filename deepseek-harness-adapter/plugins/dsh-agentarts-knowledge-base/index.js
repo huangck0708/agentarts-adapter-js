@@ -3,7 +3,7 @@
  *
  * A Host bundle that registers one `knowledge_query` tool, letting the model
  * search the deployment's knowledge bases by semantic similarity. It carries
- * its own control-plane client (`src/gateway.js`) and imports no
+ * its own data-plane client (`src/gateway.js`) and imports no
  * `@deepseek-ai/*` package; the credentials and the request signing come from
  * the AgentArts SDK.
  *

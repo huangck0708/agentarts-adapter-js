@@ -44,7 +44,7 @@ DSH（DeepSeek Harness）知识库检索插件：按平台下发的知识库清�
 | `id` | 知识库 ID，进请求路径 `knowledge_base_id` |
 | `name` | 名称，写进工具描述，模型据此区分知识库 |
 | `auth_type` | 鉴权类型，平台当前只支持 `IAM`（大小写不敏感） |
-| `endpoint` | 该 region 的控制面地址（同一 region 所有用户相同） |
+| `endpoint` | 该 region 的数据面地址（同一 region 所有用户相同） |
 | `search_config` | 该知识库的检索默认值（`top_k` / `min_score` / `rerank`） |
 
 清单里不包含鉴权信息：签名凭据由 AgentArts SDK 的凭据链提供，请求用 `V11-HMAC-SHA256` 签名，

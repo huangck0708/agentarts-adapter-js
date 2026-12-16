@@ -1,5 +1,5 @@
 /**
- * Gateway tests for the knowledge base control-plane client.
+ * Gateway tests for the knowledge base data-plane client.
  *
  * Uses a local HTTP stub server to verify request construction, response
  * parsing, error mapping, timeout handling, and URL normalization. Request
