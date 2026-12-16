@@ -79,6 +79,27 @@ test('search sends POST with correct URL, headers, and body', async () => {
   }
 })
 
+test('the signer receives the region of the knowledge base', async () => {
+  const stub = await startStub()
+  const seen = []
+  const auth = {
+    async authorize(request) {
+      seen.push(request)
+      return { ...(request.headers ?? {}), authorization: 'Bearer fake-token' }
+    },
+  }
+  try {
+    const gw = makeGateway(stub.url, {}, { region: 'cn-north-4' }, auth)
+    await gw.search('test query')
+
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].region, 'cn-north-4')
+    assert.equal(seen[0].url, `${stub.url}/v1/core/knowledge-bases/kb-123/search`)
+  } finally {
+    await stub.close()
+  }
+})
+
 test('search uses the knowledge base search defaults', async () => {
   const stub = await startStub({ body: { total: 0, search_result_list: [] } })
   try {
@@ -333,6 +354,98 @@ test('network error on unreachable host', async () => {
       return true
     },
   )
+})
+
+test('network error reports the fetch cause chain', async () => {
+  const cause = Object.assign(new Error('getaddrinfo EAI_AGAIN agentarts.example'), { code: 'EAI_AGAIN' })
+  const failure = new TypeError('fetch failed')
+  failure.cause = cause
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    throw failure
+  }
+  try {
+    await assert.rejects(
+      () => makeGateway('https://agentarts.example').search('q'),
+      (err) => {
+        assert.ok(err instanceof GatewayError)
+        assert.equal(err.code, 'network')
+        assert.equal(err.message, 'knowledge base search failed: fetch failed — getaddrinfo EAI_AGAIN agentarts.example')
+        return true
+      },
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('network error appends a cause code its message omits', async () => {
+  const cause = Object.assign(new Error('unable to verify the first certificate'), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' })
+  const failure = new TypeError('fetch failed')
+  failure.cause = cause
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    throw failure
+  }
+  try {
+    await assert.rejects(
+      () => makeGateway('https://agentarts.example').search('q'),
+      (err) => {
+        assert.ok(err instanceof GatewayError)
+        assert.equal(err.code, 'network')
+        assert.equal(
+          err.message,
+          'knowledge base search failed: fetch failed — unable to verify the first certificate [UNABLE_TO_VERIFY_LEAF_SIGNATURE]',
+        )
+        return true
+      },
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('network error without a cause keeps the fetch message', async () => {
+  const failure = new TypeError('fetch failed')
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    throw failure
+  }
+  try {
+    await assert.rejects(
+      () => makeGateway('https://agentarts.example').search('q'),
+      (err) => {
+        assert.ok(err instanceof GatewayError)
+        assert.equal(err.code, 'network')
+        assert.equal(err.message, 'knowledge base search failed: fetch failed')
+        return true
+      },
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('network error stops at a self-referencing cause', async () => {
+  const failure = new TypeError('fetch failed')
+  failure.cause = failure
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    throw failure
+  }
+  try {
+    await assert.rejects(
+      () => makeGateway('https://agentarts.example').search('q'),
+      (err) => {
+        assert.ok(err instanceof GatewayError)
+        assert.equal(err.code, 'network')
+        assert.equal(err.message, 'knowledge base search failed: fetch failed')
+        return true
+      },
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
 
 test('timeout: short deadline triggers GatewayError(timeout)', async () => {

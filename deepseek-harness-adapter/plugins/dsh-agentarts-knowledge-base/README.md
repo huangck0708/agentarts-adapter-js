@@ -43,11 +43,12 @@ DSH（DeepSeek Harness）知识库检索插件：按平台下发的知识库清�
 |---|---|
 | `id` | 知识库 ID，进请求路径 `knowledge_base_id` |
 | `name` | 名称，写进工具描述，模型据此区分知识库 |
-| `auth_type` | 鉴权类型，平台当前只支持 `IAM` |
+| `auth_type` | 鉴权类型，平台当前只支持 `IAM`（大小写不敏感） |
 | `endpoint` | 该 region 的控制面地址（同一 region 所有用户相同） |
 | `search_config` | 该知识库的检索默认值（`top_k` / `min_score` / `rerank`） |
 
-清单里不包含鉴权信息：签名凭据由 AgentArts SDK 的凭据链提供，见下文“IAM 鉴权”。
+清单里不包含鉴权信息：签名凭据由 AgentArts SDK 的凭据链提供，请求用 `V11-HMAC-SHA256` 签名，
+见下文“IAM 鉴权”。
 
 ### 环境变量
 
@@ -57,6 +58,7 @@ DSH（DeepSeek Harness）知识库检索插件：按平台下发的知识库清�
 | `DSH_KNOWLEDGE_BASE_ENABLED` | 否 | 总开关（`true`/`false`，默认 `true`） |
 | `DSH_KNOWLEDGE_BASE_TIMEOUT_MS` | 否 | 请求时限（毫秒，默认 `15000`，取值限制在 100 到 120000 之间） |
 | `HUAWEICLOUD_SDK_AK` / `HUAWEICLOUD_SDK_SK` / `HUAWEICLOUD_SDK_SECURITY_TOKEN` | 否 | 签名凭据，仅在本地运行时需要。在 AgentArts 运行时里无需设置，凭据来自元数据服务 |
+| `HUAWEICLOUD_SDK_REGION` | 否 | 签名用的 region，优先于 `endpoint` 主机名推导 |
 
 ### 本地运行
 
@@ -88,15 +90,20 @@ export HUAWEICLOUD_SDK_SK='...'
 
 ### IAM 鉴权
 
-知识库控制面是 IAM 保护的，请求用 AK/SK 签名。签名凭据的来源与 `dsh-agentarts-skill` 访问 OBS 相同
-（AgentArts SDK 的 `createCredential()` 凭据链），签名使用 SDK 的 `signRequest()`：
+知识库检索接口是 IAM 保护的，请求用 AK/SK 签名。签名凭据的来源与 `dsh-agentarts-skill` 访问 OBS 相同
+（AgentArts SDK 的 `createCredential()` 凭据链），签名使用 SDK 的 V11 签名器（`createV11Signer()`）：
 
 - **凭据来源**：直接使用 AgentArts SDK 的凭据链（`createCredential()`），依次从 `HUAWEICLOUD_SDK_*`
   环境变量、`~/.huaweicloud/credentials`、AgentArts 运行时的元数据服务获取。在运行时里取得的是
   运行时委托的临时凭据，无需配置。
 - **每次请求重新获取**：临时凭据有有效期，插件不缓存凭据，每次检索都重新走一遍凭据链。
-- **签名实现**：直接用 AgentArts SDK 的签名器（`@huaweicloud/agentarts-sdk/sdk/utils/signer`），
-  产出的签名与平台自身一致，插件不重复实现签名算法。
+- **签名算法**：`V11-HMAC-SHA256`，数据面已不再接受 `SDK-HMAC-SHA256`。签名器直接用 AgentArts SDK 的
+  `@huaweicloud/agentarts-sdk/sdk/utils/signer-v11`，产出的签名与平台自身一致，插件不重复实现签名算法。
+  凭据范围是 `<日期>/<region>/apic`，请求体以 `UNSIGNED-PAYLOAD` 标记、不参与签名。
+- **region 来源**：优先用部署侧导出的 `HUAWEICLOUD_SDK_REGION`（与 `AGENT_DOMAIN_ID` 同为环境变量）；
+  没有时取 `endpoint` 主机名里的 region
+  （`agentarts.cn-north-4.myhuaweicloud.com` 即 `cn-north-4`）。两者都没有时插件保持挂载但不注册工具，
+  日志说明缺 region：签错 region 的请求会被服务端拒绝。
 - **权限要求**：用于签名的凭据需要有权调用知识库检索接口，权限不足时接口返回 403。
 - **缺少凭据时**：工具调用失败，并提示通过 SDK 凭据链或 `HUAWEICLOUD_SDK_AK`/`HUAWEICLOUD_SDK_SK`
   提供凭据。
@@ -104,9 +111,10 @@ export HUAWEICLOUD_SDK_SK='...'
 - **时限**：取凭据与检索共用同一个时限（`DSH_KNOWLEDGE_BASE_TIMEOUT_MS`）。时限从取凭据开始计时，
   超时或取消后调用立即返回，不再发出检索请求；进行中的取凭据请求无法中止，会在后台结束。
 
-请求头：SDK 签名器产出 `Authorization`（`SDK-HMAC-SHA256 Access=…, SignedHeaders=…, Signature=…`）、
-`X-Sdk-Date`、`X-Sdk-Content-Sha256`，凭据带临时令牌时另有 `X-Security-Token`；插件在签名前加入
-`X-Client-Request-ID`。
+请求头：SDK 签名器产出 `Authorization`
+（`V11-HMAC-SHA256 Credential=<AK>/<日期>/<region>/apic, SignedHeaders=…, Signature=…`）与
+`X-Sdk-Date`；插件在签名前加入 `host`、`X-Sdk-Content-Sha256: UNSIGNED-PAYLOAD`、
+`X-Client-Request-ID`，凭据带临时令牌时另有 `X-Security-Token`。
 
 ## 接口对接
 
@@ -114,7 +122,7 @@ export HUAWEICLOUD_SDK_SK='...'
 
 - **接口路径**: `POST /v1/core/knowledge-bases/{knowledge_base_id}/search`
 - **操作 ID**: `SearchCoreKnowledgeBase`
-- **鉴权**: AK/SK（取自 AgentArts SDK 凭据链）+ SDK-HMAC-SHA256 签名
+- **鉴权**: AK/SK（取自 AgentArts SDK 凭据链）+ V11-HMAC-SHA256 签名（region 进凭据范围）
 
 请求体与响应字段的完整说明见 [docs/DETAIL.md](docs/DETAIL.md)。
 
@@ -124,7 +132,7 @@ export HUAWEICLOUD_SDK_SK='...'
 ├── index.js                # 插件入口
 ├── src/
 │   ├── config.js           # 配置解析（环境变量 > bundle patch 行 > 默认值）
-│   ├── iam-auth.js         # IAM 鉴权（SDK 凭据链 + SDK 签名）
+│   ├── iam-auth.js         # IAM 鉴权（SDK 凭据链 + V11-HMAC-SHA256 签名）
 │   ├── gateway.js          # HTTP 客户端（AgentArts OpenAPI）
 │   ├── tools.js            # 工具注册（一个工具，按参数选知识库）
 │   └── log.js              # 日志工具

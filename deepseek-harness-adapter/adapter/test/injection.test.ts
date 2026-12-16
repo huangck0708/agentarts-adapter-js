@@ -185,6 +185,14 @@ describe('child env injection', () => {
     expect(env['DSH_KNOWLEDGE_BASE_ENABLED']).toBe('false');
     expect(env['DSH_KNOWLEDGE_BASE_TIMEOUT_MS']).toBe('9000');
   });
+  it('forwards the signing region the knowledge base plugin may need', () => {
+    const { config } = fixture();
+    const env = buildChildEnv(config, { HUAWEICLOUD_SDK_REGION: 'cn-north-4' });
+    // The region is a deployment environment variable like AGENT_DOMAIN_ID; the
+    // SDK credential forwarding loop passes it on, and the plugin reads it before
+    // deriving a region from the endpoint host.
+    expect(env['HUAWEICLOUD_SDK_REGION']).toBe('cn-north-4');
+  });
   it('forwards the platform knowledge base list to the child verbatim', () => {
     const knowledgeConfig = [
       {

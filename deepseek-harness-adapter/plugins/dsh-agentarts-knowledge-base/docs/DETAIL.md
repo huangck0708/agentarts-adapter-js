@@ -15,7 +15,7 @@
 |---|---|---|
 | `id` | string | 知识库 ID，进请求路径 `knowledge_base_id` |
 | `name` | string | 名称，写进工具描述 |
-| `auth_type` | string | 鉴权类型，平台当前只支持 `IAM` |
+| `auth_type` | string | 鉴权类型，平台当前只支持 `IAM`（大小写不敏感） |
 | `endpoint` | string | 该 region 的控制面地址（同一 region 所有用户相同） |
 | `search_config.top_k` | integer | 该知识库的默认返回条数（1-1000） |
 | `search_config.min_score` | number | 该知识库的默认相似度阈值（0-1） |
@@ -33,17 +33,23 @@
 
 ## 3. IAM 鉴权
 
-`src/iam-auth.js` 是知识库控制面的鉴权入口。签名凭据的来源与 `dsh-agentarts-skill` 访问 OBS 相同
-（AgentArts SDK 的 `createCredential()` 凭据链），签名使用 SDK 的 `signRequest()`：
+`src/iam-auth.js` 是知识库检索接口的鉴权入口。签名凭据的来源与 `dsh-agentarts-skill` 访问 OBS 相同
+（AgentArts SDK 的 `createCredential()` 凭据链），签名使用 SDK 的 V11 签名器（`createV11Signer()`）：
 
 - **凭据来源**：AgentArts SDK 的凭据链 `createCredential()`，依次是 `HUAWEICLOUD_SDK_AK` /
   `HUAWEICLOUD_SDK_SK` / `HUAWEICLOUD_SDK_SECURITY_TOKEN` 环境变量、`~/.huaweicloud/credentials`、
   AgentArts 运行时的元数据服务。在运行时里，元数据服务返回运行时委托的临时凭据，无需配置；
 - **每次请求重新获取**：临时凭据有有效期，插件不缓存凭据；
-- `authorize(request)` 把凭据链返回的凭据原样交给 SDK 的签名器
-  （`@huaweicloud/agentarts-sdk/sdk/utils/signer`），签名与平台自身一致，插件不实现签名算法；
-- 请求头包含 `Authorization`（`SDK-HMAC-SHA256 Access=…, SignedHeaders=…, Signature=…`）、
-  `X-Sdk-Date`、`X-Sdk-Content-Sha256`、`X-Security-Token`、`X-Client-Request-ID`；
+- **签名算法**：`V11-HMAC-SHA256`，数据面已不再接受 `SDK-HMAC-SHA256`。`authorize(request)` 用凭据链
+  返回的 AK/SK 与请求的 region 调 SDK 的 `@huaweicloud/agentarts-sdk/sdk/utils/signer-v11`，
+  签名与平台自身一致，插件不实现签名算法；凭据范围是 `<日期>/<region>/apic`，请求体以
+  `UNSIGNED-PAYLOAD` 标记、不参与签名；
+- **region 来源**：部署侧导出的 `HUAWEICLOUD_SDK_REGION`（与 `AGENT_DOMAIN_ID` 同为环境变量）> `endpoint` 主机名里的 region；都没有时插件不注册工具，
+  日志说明缺 region；
+- 请求头包含 `Authorization`
+  （`V11-HMAC-SHA256 Credential=<AK>/<日期>/<region>/apic, SignedHeaders=…, Signature=…`）、
+  `X-Sdk-Date`、`host`、`X-Sdk-Content-Sha256: UNSIGNED-PAYLOAD`、`X-Client-Request-ID`，
+  使用临时凭据时另有 `X-Security-Token`；
 - 取不到凭据或 SDK 无法加载时，调用以 `GatewayError('auth')` 失败，插件保持挂载。
 
 ## 4. 工具
@@ -67,7 +73,7 @@
 | --- | --- |
 | 接口路径 | `POST /v1/core/knowledge-bases/{knowledge_base_id}/search` |
 | 操作 ID | `SearchCoreKnowledgeBase` |
-| 鉴权 | AK/SK 签名：`SDK-HMAC-SHA256`，使用临时凭据时附带 `X-Security-Token` |
+| 鉴权 | AK/SK 签名：`V11-HMAC-SHA256`（region 进凭据范围），使用临时凭据时附带 `X-Security-Token` |
 | Content-Type | `application/json` |
 
 请求体：

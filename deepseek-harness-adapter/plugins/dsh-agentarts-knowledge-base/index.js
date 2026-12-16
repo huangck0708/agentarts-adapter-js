@@ -73,9 +73,9 @@ export function apply(ctx, rawConfig) {
   for (const knowledgeBase of config.knowledgeBases) {
     // Each request owns its AbortSignal, so the gateway holds nothing to dispose.
     gateways.set(knowledgeBase.id, new KnowledgeBaseGateway(config, knowledgeBase, auth))
-    log.info(`active — ${knowledgeBase.name} (${knowledgeBase.id})`)
+    log.info(`active — ${knowledgeBase.name} (${knowledgeBase.id}) in ${knowledgeBase.region}`)
   }
-  log.info('request signing — AK/SK from the AgentArts SDK credential chain')
+  log.info('request signing — V11-HMAC-SHA256 with AK/SK from the AgentArts SDK credential chain')
   applyTools(ctx, gateways, config.knowledgeBases)
 
   // The prompt registry is read without a hard dependency; `ctx.effect` makes

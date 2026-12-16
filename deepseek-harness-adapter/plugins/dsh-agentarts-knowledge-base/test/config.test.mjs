@@ -15,6 +15,7 @@ import {
   parseKnowledgeBase,
   parseKnowledgeBases,
   parseConfigPayload,
+  regionFromEndpoint,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_TOP_K,
   DEFAULT_MIN_SCORE,
@@ -192,4 +193,67 @@ test('checkReady reports when a knowledge base uses another auth type', () => {
   const result = checkReady(config)
   assert.equal(result.ok, false)
   assert.match(result.reason, /auth type/)
+})
+
+test('checkReady accepts the IAM auth type in any case', () => {
+  const config = resolveConfig(undefined, {
+    DSH_KNOWLEDGE_BASE_CONFIG: JSON.stringify([{ ...PLATFORM_ENTRY, auth_type: 'iam' }]),
+  })
+
+  assert.equal(checkReady(config).ok, true)
+})
+
+// ── Region ──
+
+test('parseKnowledgeBase accepts the auth type in any case', () => {
+  assert.equal(parseKnowledgeBase({ ...PLATFORM_ENTRY, auth_type: 'iam' }).authType, 'IAM')
+  assert.equal(parseKnowledgeBase({ ...PLATFORM_ENTRY, auth_type: 'Iam' }).authType, 'IAM')
+})
+
+test('regionFromEndpoint reads the region from the endpoint host', () => {
+  assert.equal(regionFromEndpoint('https://agentarts.cn-north-4.myhuaweicloud.com'), 'cn-north-4')
+  assert.equal(regionFromEndpoint('agentarts.ap-southeast-1.myhuaweicloud.com'), 'ap-southeast-1')
+  assert.equal(regionFromEndpoint('https://kb.internal.example.com'), '')
+  assert.equal(regionFromEndpoint(''), '')
+})
+
+test('resolveConfig takes the region from the endpoint host', () => {
+  const config = resolveConfig({ knowledgeBases: [PLATFORM_ENTRY] }, {})
+
+  assert.equal(config.knowledgeBases[0].region, 'cn-north-4')
+})
+
+test('the region variable wins over the endpoint host', () => {
+  const config = resolveConfig({ knowledgeBases: [PLATFORM_ENTRY] }, { HUAWEICLOUD_SDK_REGION: 'cn-south-1' })
+
+  assert.equal(config.knowledgeBases[0].region, 'cn-south-1')
+})
+
+test('the region variable applies when the endpoint names no region', () => {
+  const config = resolveConfig(
+    { knowledgeBases: [{ id: 'kb-1', endpoint: 'https://kb.internal.example.com' }] },
+    { HUAWEICLOUD_SDK_REGION: 'cn-south-1' },
+  )
+
+  assert.equal(config.knowledgeBases[0].region, 'cn-south-1')
+})
+
+test('other region variables are not read', () => {
+  const config = resolveConfig(
+    { knowledgeBases: [{ id: 'kb-1', endpoint: 'https://kb.internal.example.com' }] },
+    { HUAWEICLOUD_REGION: 'cn-south-1', OS_REGION_NAME: 'cn-east-2' },
+  )
+
+  assert.equal(config.knowledgeBases[0].region, '')
+})
+test('checkReady reports when a knowledge base has no region', () => {
+  const config = resolveConfig(
+    { knowledgeBases: [{ id: 'kb-1', endpoint: 'https://kb.internal.example.com' }] },
+    {},
+  )
+
+  const result = checkReady(config)
+  assert.equal(result.ok, false)
+  assert.match(result.reason, /region/)
+  assert.match(result.reason, /V11-HMAC-SHA256/)
 })

@@ -3,7 +3,8 @@
  *
  * Signing credentials come from the AgentArts SDK credential chain, the same
  * resolution `dsh-agentarts-skill` uses for OBS, and are resolved again for every
- * request.
+ * request. Requests carry the SDK's V11-HMAC-SHA256 signature, whose credential
+ * scope names the region.
  */
 
 import test from 'node:test'
@@ -14,12 +15,36 @@ import { IamAuth, IamAuthError, resolveCredentials, AK_ENV, SK_ENV } from '../sr
 const REQUEST = {
   method: 'POST',
   url: 'https://agentarts.cn-north-4.myhuaweicloud.com/v1/core/knowledge-bases/123/search',
+  region: 'cn-north-4',
   headers: { 'content-type': 'application/json' },
   body: '{"query":"q"}',
 }
 
 /** Shaped like the credentials the SDK chain returns. */
 const CREDENTIALS = { ak: 'AKIDEXAMPLE', sk: 'SECRETEXAMPLE', securityToken: 'STSTOKEN' }
+
+/**
+ * A stand-in for the SDK V11 signer: it records what it was asked to sign and
+ * stamps the region into the Authorization header the way the SDK does.
+ *
+ * @param {object[]} [signed] - receives one record per signature
+ * @returns {{createV11Signer: Function}} the signer module
+ */
+function createSignerDouble(signed = []) {
+  return {
+    createV11Signer(ak, sk, region) {
+      return {
+        sign(method, path, queryParams, headers) {
+          signed.push({ ak, sk, region, method, path, queryParams, headers })
+          return {
+            ...headers,
+            Authorization: `V11-HMAC-SHA256 Credential=${ak}/${region}/apic, SignedHeaders=host, Signature=fake`,
+          }
+        },
+      }
+    },
+  }
+}
 
 /** A credential factory that counts how often it is asked. */
 function createCredentialFactory(credentials = CREDENTIALS) {
@@ -66,7 +91,7 @@ test('cancelling while the SDK loads skips the credential chain', async (t) => {
   let finishLoading
   const auth = new IamAuth({
     loadCredentialModule: () => new Promise((resolve) => { finishLoading = resolve }),
-    loadSigner: async () => ({ signRequest: async (_method, _url, headers) => headers }),
+    loadSigner: async () => createSignerDouble(),
   })
 
   const pending = auth.authorize(REQUEST, controller.signal)
@@ -81,7 +106,7 @@ test('credentials are resolved again for every request', async () => {
   const source = createCredentialFactory()
   const auth = new IamAuth({
     credentialFactory: source.factory,
-    loadSigner: async () => ({ signRequest: async (_m, _u, headers) => headers }),
+    loadSigner: async () => createSignerDouble(),
   })
 
   await auth.authorize(REQUEST)
@@ -138,54 +163,91 @@ test('an SDK that cannot be loaded is logged and reported with a fixed message',
 
 // ── Signature ──
 
-test('the signed request matches the AgentArts SDK signer byte for byte', async () => {
-  // A fixed date makes the signature reproducible; the expected value is the
-  // one the SDK itself produces for the same request. The credentials mirror
-  // the SDK's credential object: the key pair and the token are fields that
-  // the signer reads through getAk()/getSk() and `securityToken`.
-  const sdkCredentials = {
-    ak: 'AKIDEXAMPLE',
-    sk: 'SECRETEXAMPLE',
-    securityToken: 'STSTOKEN',
-    getAk() {
-      return this.ak
-    },
-    getSk() {
-      return this.sk
-    },
-  }
-  const auth = new IamAuth({ newRequestId: () => 'req-1', credentialFactory: async () => sdkCredentials })
+test('the V11 signature carries the region and the signed request headers', async () => {
+  const signed = []
+  const module = createSignerDouble(signed)
+  const headers = await new IamAuth({
+    newRequestId: () => 'req-1',
+    credentialFactory: async () => CREDENTIALS,
+    loadSigner: async () => module,
+  }).authorize(REQUEST)
 
-  const headers = await auth.authorize({
-    ...REQUEST,
-    headers: { ...REQUEST.headers, 'X-Sdk-Date': '20261208T120000Z' },
+  assert.equal(signed.length, 1)
+  const [record] = signed
+  assert.equal(record.ak, 'AKIDEXAMPLE')
+  assert.equal(record.sk, 'SECRETEXAMPLE')
+  assert.equal(record.region, 'cn-north-4')
+  assert.equal(record.method, 'POST')
+  assert.equal(record.path, '/v1/core/knowledge-bases/123/search')
+  assert.equal(record.headers.host, 'agentarts.cn-north-4.myhuaweicloud.com')
+  assert.equal(record.headers['x-sdk-content-sha256'], 'UNSIGNED-PAYLOAD')
+  assert.equal(record.headers['X-Security-Token'], 'STSTOKEN')
+  assert.equal(record.headers['X-Client-Request-ID'], 'req-1')
+  assert.equal(record.headers['content-type'], 'application/json')
+  assert.match(headers.Authorization, /^V11-HMAC-SHA256 Credential=AKIDEXAMPLE\/cn-north-4\/apic/)
+})
+
+test('a credential without a token sends no security token header', async () => {
+  const signed = []
+  const auth = new IamAuth({
+    credentialFactory: async () => ({ ak: 'AKIDEXAMPLE', sk: 'SECRETEXAMPLE' }),
+    loadSigner: async () => createSignerDouble(signed),
   })
 
-  assert.equal(
-    headers.Authorization,
-    'SDK-HMAC-SHA256 Access=AKIDEXAMPLE, SignedHeaders=content-type;host;x-client-request-id;'
-    + 'x-sdk-content-sha256;x-sdk-date, Signature=d7203a051d40e36249d6a88acbe58b32507feedaae0e4e772f9891591bd65b9b',
+  await auth.authorize(REQUEST)
+
+  assert.equal('X-Security-Token' in signed[0].headers, false)
+})
+
+test('a request without a region is refused before any credential lookup', async () => {
+  const source = createCredentialFactory()
+  const auth = new IamAuth({
+    credentialFactory: source.factory,
+    loadSigner: async () => createSignerDouble(),
+  })
+
+  await assert.rejects(
+    () => auth.authorize({ ...REQUEST, region: '' }),
+    (error) => error instanceof IamAuthError && /needs the region/.test(error.message),
   )
-  assert.equal(headers['X-Sdk-Content-Sha256'], 'cf11c31927352aeaa5b9ef86ce8f95a954bcd8e6a415f8cd3922101d92dba903')
-  assert.equal(headers['X-Security-Token'], 'STSTOKEN')
+  assert.equal(source.calls.length, 0)
+})
+
+test('the SDK V11 signer produces the AgentArts credential scope', async () => {
+  const { createV11Signer } = await import('@huaweicloud/agentarts-sdk/sdk/utils/signer-v11')
+  const signed = createV11Signer('AKIDEXAMPLE', 'SECRETEXAMPLE', 'cn-north-4').sign(
+    'POST',
+    '/v1/core/knowledge-bases/123/search',
+    new URLSearchParams(),
+    {
+      host: 'agentarts.cn-north-4.myhuaweicloud.com',
+      'content-type': 'application/json',
+      'x-sdk-content-sha256': 'UNSIGNED-PAYLOAD',
+      'X-Client-Request-ID': 'req-1',
+    },
+  )
+
+  const authorization = Object.entries(signed).find(([key]) => key.toLowerCase() === 'authorization')?.[1]
+  assert.match(
+    authorization,
+    /^V11-HMAC-SHA256 Credential=AKIDEXAMPLE\/\d{8}\/cn-north-4\/apic, SignedHeaders=/,
+  )
+  assert.match(signed['x-sdk-date'], /^\d{8}T\d{6}Z$/)
 })
 
 test('every request carries its own client request id', async () => {
   const seen = []
   const auth = new IamAuth({
     credentialFactory: createCredentialFactory().factory,
-    loadSigner: async () => ({
-      signRequest: async (_method, _url, headers) => {
-        seen.push(headers['X-Client-Request-ID'])
-        return headers
-      },
-    }),
+    loadSigner: async () => createSignerDouble(seen),
   })
 
   await auth.authorize(REQUEST)
   await auth.authorize(REQUEST)
 
   assert.equal(seen.length, 2)
-  assert.notEqual(seen[0], seen[1])
-  assert.match(seen[0], /[0-9a-f-]{36}/)
+  const first = seen[0].headers['X-Client-Request-ID']
+  const second = seen[1].headers['X-Client-Request-ID']
+  assert.notEqual(first, second)
+  assert.match(first, /[0-9a-f-]{36}/)
 })

@@ -127,8 +127,8 @@ test('apply logs the active knowledge bases', () => {
 test('the tool description carries the knowledge base names and ids', () => {
   const saved = process.env.DSH_KNOWLEDGE_BASE_CONFIG
   process.env.DSH_KNOWLEDGE_BASE_CONFIG = JSON.stringify([
-    { id: '123', name: '手册甲', auth_type: 'IAM', endpoint: 'https://kb.example' },
-    { id: '456', name: '手册乙', auth_type: 'IAM', endpoint: 'https://kb.example' },
+    { id: '123', name: '手册甲', auth_type: 'IAM', endpoint: 'https://agentarts.cn-north-4.myhuaweicloud.com' },
+    { id: '456', name: '手册乙', auth_type: 'IAM', endpoint: 'https://agentarts.cn-north-4.myhuaweicloud.com' },
   ])
   try {
     const ctx = createMockCtx()

@@ -13,6 +13,13 @@
  * The bundle patch row carries the same shape, so a local run needs no
  * platform metadata.
  *
+ * `auth_type` is matched case-insensitively: the platform may send `IAM`, `iam`
+ * or `Iam`.
+ *
+ * The region is needed for the V11-HMAC-SHA256 request signature. It comes from
+ * `HUAWEICLOUD_SDK_REGION` and then from the endpoint host
+ * (`agentarts.cn-north-4` carries `cn-north-4`).
+ *
  * Precedence: environment > bundle patch row > built-in defaults.
  *
  * | variable | required | meaning |
@@ -20,6 +27,7 @@
  * | `DSH_KNOWLEDGE_BASE_ENABLED` | no | master switch (`true`/`false`) |
  * | `DSH_KNOWLEDGE_BASE_CONFIG` | to register the tool | the knowledge base list (JSON array) |
  * | `DSH_KNOWLEDGE_BASE_TIMEOUT_MS` | no | request deadline in ms (clamped to 100-120000) |
+ * | `HUAWEICLOUD_SDK_REGION` | to sign requests when the endpoint host names no region | the region of the V11-HMAC-SHA256 credential scope |
  *
  * @module dsh-agentarts-knowledge-base/config
  */
@@ -29,6 +37,9 @@
 const ENV_ENABLED = 'DSH_KNOWLEDGE_BASE_ENABLED'
 const ENV_CONFIG = 'DSH_KNOWLEDGE_BASE_CONFIG'
 const ENV_TIMEOUT_MS = 'DSH_KNOWLEDGE_BASE_TIMEOUT_MS'
+
+/** The region variable the deployment agrees to set, read before the endpoint host. */
+export const REGION_ENV = 'HUAWEICLOUD_SDK_REGION'
 
 // ── Defaults ──
 
@@ -87,13 +98,48 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+/** A Huawei Cloud region label, such as `cn-north-4`. */
+const REGION_LABEL = /^[a-z]{2,4}(?:-[a-z0-9]+)+-\d+$/
+
+/**
+ * Read the region from an endpoint host.
+ *
+ * The regional endpoints carry the region as a host label, as in
+ * `agentarts.cn-north-4.myhuaweicloud.com`.
+ *
+ * @param {string} endpoint - endpoint URL or host
+ * @returns {string} the region, empty when the host names none
+ */
+export function regionFromEndpoint(endpoint) {
+  const text = asString(endpoint)
+  if (text === '') return ''
+  let host
+  try {
+    host = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`).hostname
+  } catch {
+    // An endpoint that is not a URL names no region; signing then fails loud.
+    return ''
+  }
+  return host.split('.').find(label => REGION_LABEL.test(label)) ?? ''
+}
+
+/**
+ * Read the region from the deployment's region variable.
+ *
+ * @param {Record<string, string|undefined>} env - environment source
+ * @returns {string} the region, empty when none is set
+ */
+function regionFromEnv(env) {
+  return asString(env[REGION_ENV])
+}
+
 /**
  * Parse one knowledge base entry.
  *
  * `id` identifies the knowledge base in the request path, `name` labels it for
- * the model, `auth_type` must be `IAM`, the only supported authentication type,
- * and `endpoint` is the regional control-plane address. `search_config`
- * carries the search defaults; out-of-range values are clamped.
+ * the model, `auth_type` must be `IAM` (any case), the only supported
+ * authentication type, `endpoint` is the regional control-plane address, and
+ * `search_config` carries the search defaults; out-of-range values are clamped.
  *
  * @param {unknown} raw - one entry of the knowledge base list
  * @returns {object|undefined} the parsed entry, absent when the entry is not an object or has no id
@@ -107,7 +153,7 @@ export function parseKnowledgeBase(raw) {
   return {
     id,
     name: asString(raw.name) || id,
-    authType: asString(raw.auth_type) || AUTH_TYPE_IAM,
+    authType: asString(raw.auth_type).toUpperCase() || AUTH_TYPE_IAM,
     endpoint: asString(raw.endpoint),
     defaults: {
       topK: Math.round(asNumber(search.top_k, DEFAULT_TOP_K, TOP_K_RANGE)),
@@ -170,12 +216,18 @@ export function resolveConfig(raw, env = process.env) {
 
   const fromEnv = parseConfigPayload(env[ENV_CONFIG])
   const fromRow = parseKnowledgeBases(layer.knowledgeBases)
+  // The list comes whole from the first source that carries one; the sources
+  // are alternatives, not layers to merge per knowledge base.
+  const knowledgeBases = (fromEnv.length > 0 ? fromEnv : fromRow).map((entry) => ({
+    ...entry,
+    // The deployment's region variable wins; the endpoint host is the region
+    // the request actually reaches.
+    region: regionFromEnv(env) || regionFromEndpoint(entry.endpoint),
+  }))
 
   return {
     enabled: asBool(env[ENV_ENABLED], asBool(layer.enabled, true)),
-    // The list comes whole from the first source that carries one; the sources
-    // are alternatives, not layers to merge per knowledge base.
-    knowledgeBases: fromEnv.length > 0 ? fromEnv : fromRow,
+    knowledgeBases,
     timeoutMs: asNumber(
       numeric(env[ENV_TIMEOUT_MS]) ?? numeric(layer.timeoutMs),
       DEFAULT_TIMEOUT_MS,
@@ -188,7 +240,9 @@ export function resolveConfig(raw, env = process.env) {
  * Whether the plugin has everything it needs to register its tool.
  *
  * Signing credentials are not checked here: like `dsh-agentarts-skill`, the plugin
- * takes them from the AgentArts SDK credential chain when a request is made.
+ * takes them from the AgentArts SDK credential chain when a request is made. The
+ * region is: the V11-HMAC-SHA256 signature covers it, and a request signed for
+ * the wrong region is refused.
  *
  * @param {object} config - resolved configuration
  * @returns {{ok: true} | {ok: false, reason: string}}
@@ -204,6 +258,14 @@ export function checkReady(config) {
   const otherAuth = config.knowledgeBases.find(entry => entry.authType !== AUTH_TYPE_IAM)
   if (otherAuth !== undefined) {
     return { ok: false, reason: `knowledge base "${otherAuth.id}" uses the unsupported auth type "${otherAuth.authType}"` }
+  }
+  const withoutRegion = config.knowledgeBases.find(entry => entry.region === '')
+  if (withoutRegion !== undefined) {
+    return {
+      ok: false,
+      reason: `knowledge base "${withoutRegion.id}" has no region for the V11-HMAC-SHA256 signature `
+        + `(use an endpoint like agentarts.<region>.myhuaweicloud.com, or export ${REGION_ENV})`,
+    }
   }
   return { ok: true }
 }

@@ -437,7 +437,7 @@ export type * from './types.js'
 | `AGENTRUN_MAX_CONCURRENCY` / `DSH_ACP_MAX_CONCURRENCY` | `maxConcurrency` | 15 | 由 SDK 执行，超限 503 |
 | `DSH_ACP_LOG_LEVEL` | `logLevel` | `info` | **已解析但未被消费** |
 | `DSH_ENV_FILE` | — | `.env` | `.env` 文件路径 |
-| `agent_metadata` / `AGENT_METADATA` / `AGENT_METADATA_FILE` | — | — | 托管元数据：JSON 文本或文件路径。字段 `system_prompt`、`model_config{name,base_url,api_key,credential_provider_name}`、`knowledge_config[]`（知识库清单，原样经 `DSH_KNOWLEDGE_BASE_CONFIG` 转发；插件用 AgentArts SDK 凭据链的 AK/SK 签名，与 `dsh-agentarts-skill` 相同）；非法 JSON/类型直接抛错；`allowed_tools` 经 `AGENTARTS_ALLOWED_TOOLS` 透传给 dsh-agentarts-tool-policy 插件强制执行 |
+| `agent_metadata` / `AGENT_METADATA` / `AGENT_METADATA_FILE` | — | — | 托管元数据：JSON 文本或文件路径。字段 `system_prompt`、`model_config{name,base_url,api_key,credential_provider_name}`、`knowledge_config[]`（知识库清单，原样经 `DSH_KNOWLEDGE_BASE_CONFIG` 转发；插件用 AgentArts SDK 凭据链的 AK/SK 做 `V11-HMAC-SHA256` 签名，凭据链与 `dsh-agentarts-skill` 相同，签名 region 先取部署环境变量 `HUAWEICLOUD_SDK_REGION`，未设置时从 `endpoint` 主机名推导，`auth_type` 大小写不敏感）；非法 JSON/类型直接抛错；`allowed_tools` 经 `AGENTARTS_ALLOWED_TOOLS` 透传给 dsh-agentarts-tool-policy 插件强制执行 |
 
 托管元数据是本包与 AgentArts 控制面的契约：`system_prompt` 成为默认系统提示词、`model_config` 提供模型名/端点/密钥、`knowledge_config` 提供知识库清单。Gateway 地址只接受显式环境变量，不再读取 `mcp_gateway_config`。环境变量始终优先于元数据。
 
@@ -455,7 +455,7 @@ export type * from './types.js'
 | `DSH_ACP_MCP_STARTUP_MODE` | 子进程插件 env | `background` | `background` 不等待 MCP 连接/发现；`foreground` 等待但容忍首次失败；`strict` 保留 DSH 原行为 |
 | `DSH_ACP_MCP_STARTUP_TIMEOUT_MS` | 子进程插件 env | 30000 | 非 strict 模式下每次 MCP 连接及工具发现的预算；后台模式不占用会话创建时长 |
 
-子进程环境由 `metadata.ts · childEnvironment` 白名单构造：只放行 OS/CLI 变量（`PATH`、`HOME`、`COMSPEC`、`TEMP`…）、`DSH_HOME`/XDG 目录、`DEEPSEEK_API_KEY`/`DEEPSEEK_BASE_URL`、`NODE_EXTRA_CA_CERTS`/`SSL_CERT_*` 等；平台侧凭证（如 `AGENTARTS_*`）不会进入子进程。所有整数型 `DSH_ACP_*` 只有正整数才生效，其余回退默认值。
+子进程环境由 `metadata.ts · childEnvironment` 白名单构造：只放行 OS/CLI 变量（`PATH`、`HOME`、`COMSPEC`、`TEMP`…）、`DSH_HOME`/XDG 目录、`DEEPSEEK_API_KEY`/`DEEPSEEK_BASE_URL`、`NODE_EXTRA_CA_CERTS`/`SSL_CERT_*` 等；平台侧凭证（如 `AGENTARTS_*`）不会进入子进程。凭据类变量（`HUAWEICLOUD_SDK_AK`/`SK`/`SECURITY_TOKEN`、`HUAWEICLOUD_SDK_REGION` 等）与 `AGENT_DOMAIN_ID` 同为部署侧环境变量，由 adapter 的凭据转发逻辑传入子进程。所有整数型 `DSH_ACP_*` 只有正整数才生效，其余回退默认值。
 
 ### 7.3 会话与回合
 

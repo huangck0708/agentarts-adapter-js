@@ -136,6 +136,40 @@ function refusedRedirect(error) {
 }
 
 /**
+ * Describe a failed `fetch` together with the causes it carries.
+ *
+ * `fetch` rejects with `TypeError: fetch failed` and puts the OS-level failure
+ * in `error.cause` (`ENOTFOUND`, `ECONNREFUSED`, certificate errors), so the
+ * cause chain is the only part that names why the request could not complete.
+ * A cause's code is appended only when its own message omits it.
+ *
+ * @param {unknown} error - the rejection from `fetch`
+ * @returns {string} the outermost message followed by each cause, oldest cause last
+ */
+function networkDetail(error) {
+  /** @type {string[]} */
+  const parts = []
+  let current = error
+  // The chain is short in practice; the cap and the identity check bound a
+  // malformed or self-referencing chain.
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (current === undefined) break
+    if (!(current instanceof Error)) {
+      parts.push(String(current))
+      break
+    }
+    const { code, cause } = /** @type {{code?: unknown, cause?: unknown}} */ (current)
+    const codeText = typeof code === 'string' && code !== '' && !current.message.includes(code)
+      ? ` [${code}]`
+      : ''
+    parts.push(`${current.message}${codeText}`)
+    if (cause === current) break
+    current = cause
+  }
+  return parts.join(' — ')
+}
+
+/**
  * Normalize one search hit into the tool's canonical output shape.
  *
  * `doc_id`, `chunk_id`, `title`, `chunk_text` and `score` are present on every
@@ -241,6 +275,7 @@ export class KnowledgeBaseGateway {
       headers = await untilAborted(this.#auth.authorize({
         method,
         url,
+        region: this.#knowledgeBase.region,
         headers: { 'content-type': 'application/json' },
         body,
       }, signal), signal)
@@ -262,7 +297,7 @@ export class KnowledgeBaseGateway {
       if (refusedRedirect(error)) {
         throw new GatewayError('http', `${options.label} failed: unexpected redirect`)
       }
-      throw new GatewayError('network', `${options.label} failed: ${error instanceof Error ? error.message : String(error)}`)
+      throw new GatewayError('network', `${options.label} failed: ${networkDetail(error)}`)
     }
 
     if (!response.ok) {

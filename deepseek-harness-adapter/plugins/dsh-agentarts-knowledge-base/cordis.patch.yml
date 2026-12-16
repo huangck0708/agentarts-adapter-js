@@ -14,6 +14,9 @@
 #   DSH_KNOWLEDGE_BASE_ENABLED     (optional; true/false, default true)
 #   DSH_KNOWLEDGE_BASE_CONFIG      (needed for the tool to be registered; the platform's knowledge base list, JSON)
 #   DSH_KNOWLEDGE_BASE_TIMEOUT_MS  (optional; milliseconds, clamped to 100-120000, default 15000)
+#   HUAWEICLOUD_SDK_REGION         (read before the endpoint host, which names the region
+#                                   when this variable is unset; requests are signed with
+#                                   V11-HMAC-SHA256)
 #
 # Signing credentials are not configured here: like dsh-agentarts-skill, the plugin
 # takes them from the AgentArts SDK credential chain (the HUAWEICLOUD_SDK_*

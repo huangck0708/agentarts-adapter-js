@@ -8,7 +8,9 @@
  * the temporary credentials of the runtime delegation. This is the credential
  * resolution `dsh-agentarts-skill` uses for OBS.
  *
- * The request signing is the SDK's own (`signRequest`).
+ * The request signing is the SDK's own V11 signer (`createV11Signer`), the
+ * signature the AgentArts data plane requires: `V11-HMAC-SHA256`, with the
+ * region in the credential scope and the body sent as `UNSIGNED-PAYLOAD`.
  *
  * @module dsh-agentarts-knowledge-base/iam-auth
  */
@@ -106,9 +108,9 @@ export async function resolveCredentials(options = {}) {
  * Load the SDK signer, reporting an SDK that cannot be loaded as a typed
  * failure.
  *
- * @param {() => Promise<{signRequest: Function}>} load - the signer loader
+ * @param {() => Promise<{createV11Signer: Function}>} load - the signer loader
  * @param {{warn: (message: string) => void}|undefined} log - receives the detail when the SDK cannot be loaded
- * @returns {Promise<{signRequest: Function}>} the signer module
+ * @returns {Promise<{createV11Signer: Function}>} the signer module
  * @throws {IamAuthError} when the module cannot be loaded
  */
 async function loadSigner(load, log) {
@@ -132,14 +134,14 @@ export class IamAuth {
    * @param {() => string} [options.newRequestId] - client request id factory, for reproducible signatures
    * @param {() => Promise<{ak?: string, sk?: string}>} [options.credentialFactory] - credential source, for tests
    * @param {typeof loadCredentialModule} [options.loadCredentialModule] - module loader, for tests
-   * @param {() => Promise<{signRequest: Function}>} [options.loadSigner] - signer loader, for tests
+   * @param {() => Promise<{createV11Signer: Function}>} [options.loadSigner] - signer loader, for tests
    * @param {{warn: (message: string) => void}} [options.log] - receives the detail when the SDK cannot be loaded
    */
   constructor(options = {}) {
     this.#newRequestId = options.newRequestId ?? (() => randomUUID())
     this.#credentialFactory = options.credentialFactory
     this.#loadCredentialModule = options.loadCredentialModule
-    this.#loadSigner = options.loadSigner ?? (() => import('@huaweicloud/agentarts-sdk/sdk/utils/signer'))
+    this.#loadSigner = options.loadSigner ?? (() => import('@huaweicloud/agentarts-sdk/sdk/utils/signer-v11'))
     this.#log = options.log
   }
 
@@ -149,13 +151,18 @@ export class IamAuth {
    * @param {object} request - the request to authenticate
    * @param {string} request.method - HTTP method
    * @param {string} request.url - absolute request URL
+   * @param {string} request.region - region the endpoint belongs to; the V11 signature covers it
    * @param {Record<string, string>} [request.headers] - the caller's headers
-   * @param {string} [request.body] - the exact request body text that is sent
    * @param {AbortSignal} [signal] - cancellation for the credential and signing steps
    * @returns {Promise<Record<string, string>>} the headers to send
-   * @throws {IamAuthError} when no credentials are available or the SDK cannot be loaded
+   * @throws {IamAuthError} when no credentials or region are available, or the SDK cannot be loaded
    */
   async authorize(request, signal) {
+    signal?.throwIfAborted()
+    const region = typeof request.region === 'string' ? request.region.trim() : ''
+    if (region === '') {
+      throw new IamAuthError('a V11-HMAC-SHA256 signature needs the region of the endpoint')
+    }
     const credentials = await resolveCredentials({
       credentialFactory: this.#credentialFactory,
       loadCredentialModule: this.#loadCredentialModule,
@@ -163,17 +170,21 @@ export class IamAuth {
       signal,
     })
     signal?.throwIfAborted()
-    const { signRequest } = await loadSigner(this.#loadSigner, this.#log)
+    const { createV11Signer } = await loadSigner(this.#loadSigner, this.#log)
     signal?.throwIfAborted()
-    // The SDK signer takes the credentials the chain returned as they are: it
-    // reads the key pair through getAk()/getSk() and the token from `securityToken`.
-    return await signRequest(
-      request.method,
-      request.url,
-      { ...(request.headers ?? {}), 'X-Client-Request-ID': this.#newRequestId() },
-      request.body,
-      [],
-      credentials,
-    )
+    const url = new URL(request.url)
+    // The SDK signs the headers it is given, so the request must send exactly
+    // these: `host` and the payload marker are part of the V11 scope, and a
+    // temporary credential also carries its token.
+    const headers = {
+      ...(request.headers ?? {}),
+      host: url.host,
+      'x-sdk-content-sha256': 'UNSIGNED-PAYLOAD',
+      'X-Client-Request-ID': this.#newRequestId(),
+    }
+    const token = credentials.securityToken ?? credentials.security_token
+    if (typeof token === 'string' && token !== '') headers['X-Security-Token'] = token
+    return createV11Signer(credentials.ak, credentials.sk, region)
+      .sign(request.method, url.pathname, url.searchParams, headers)
   }
 }
