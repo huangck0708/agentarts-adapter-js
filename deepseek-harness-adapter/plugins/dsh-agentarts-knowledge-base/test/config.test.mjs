@@ -223,10 +223,23 @@ test('resolveConfig takes the region from the endpoint host', () => {
   assert.equal(config.knowledgeBases[0].region, 'cn-north-4')
 })
 
-test('the region variable wins over the endpoint host', () => {
+test('the endpoint host wins over the region variable', () => {
   const config = resolveConfig({ knowledgeBases: [PLATFORM_ENTRY] }, { HUAWEICLOUD_SDK_REGION: 'cn-south-1' })
 
-  assert.equal(config.knowledgeBases[0].region, 'cn-south-1')
+  assert.equal(config.knowledgeBases[0].region, 'cn-north-4')
+})
+
+test('a region injected for the memory base does not mis-sign the knowledge base', () => {
+  // Enabling the memory base makes the Adapter inject HUAWEICLOUD_SDK_REGION
+  // (default cn-southwest-2) even when the deployment exports none, and forward
+  // the platform list as DSH_KNOWLEDGE_BASE_CONFIG. The knowledge base still
+  // signs for its own endpoint region, not the memory default.
+  const config = resolveConfig({}, {
+    HUAWEICLOUD_SDK_REGION: 'cn-southwest-2',
+    DSH_KNOWLEDGE_BASE_CONFIG: JSON.stringify([PLATFORM_ENTRY]),
+  })
+
+  assert.equal(config.knowledgeBases[0].region, 'cn-north-4')
 })
 
 test('the region variable applies when the endpoint names no region', () => {

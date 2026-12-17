@@ -44,7 +44,7 @@
   返回的 AK/SK 与请求的 region 调 SDK 的 `@huaweicloud/agentarts-sdk/sdk/utils/signer-v11`，
   签名与平台自身一致，插件不实现签名算法；凭据范围是 `<日期>/<region>/apic`，请求体以
   `UNSIGNED-PAYLOAD` 标记、不参与签名；
-- **region 来源**：部署侧导出的 `HUAWEICLOUD_SDK_REGION`（与 `AGENT_DOMAIN_ID` 同为环境变量）> `endpoint` 主机名里的 region；都没有时插件不注册工具，
+- **region 来源**：`endpoint` 主机名里的 region（请求实际到达、数据面校验的区域）> 部署侧导出的 `HUAWEICLOUD_SDK_REGION`（仅当 endpoint 不含 region 时回退）；都没有时插件不注册工具，
   日志说明缺 region；
 - 请求头包含 `Authorization`
   （`V11-HMAC-SHA256 Credential=<AK>/<日期>/<region>/apic, SignedHeaders=…, Signature=…`）、

@@ -9,6 +9,7 @@ import { parse } from 'yaml';
 import { buildChildEnv, loadAdapterConfig, redactEnv } from '../src/config.js';
 import { materializeProfile } from '../src/patch.js';
 import type { InvocationRequest } from '../src/types.js';
+import { resolveConfig } from '../../plugins/dsh-agentarts-knowledge-base/src/config.js';
 
 vi.mock('node:child_process', () => ({ spawnSync: vi.fn(() => ({ status: 0 })) }));
 
@@ -189,9 +190,32 @@ describe('child env injection', () => {
     const { config } = fixture();
     const env = buildChildEnv(config, { HUAWEICLOUD_SDK_REGION: 'cn-north-4' });
     // The region is a deployment environment variable like AGENT_DOMAIN_ID; the
-    // SDK credential forwarding loop passes it on, and the plugin reads it before
-    // deriving a region from the endpoint host.
+    // SDK credential forwarding loop passes it on. The plugin derives the region
+    // from the endpoint host first and uses this variable only as the fallback.
     expect(env['HUAWEICLOUD_SDK_REGION']).toBe('cn-north-4');
+  });
+  it('signs the knowledge base for its endpoint region when the memory base is also enabled', () => {
+    const knowledgeConfig = [
+      { id: '123', name: 'kb', auth_type: 'IAM', endpoint: 'https://agentarts.cn-north-4.myhuaweicloud.com' },
+    ];
+    const config = loadAdapterConfig({
+      env: {},
+      argv: {
+        metadata: JSON.stringify({
+          agent_metadata: {
+            model_config: { name: 'm', api_key: 'inline' },
+            memory_config: { id: 'memory-id' },
+            knowledge_config: knowledgeConfig,
+          },
+        }),
+      },
+    });
+    const env = buildChildEnv(config, {});
+    // Memory enabled with no deployment region injects the default signing region.
+    expect(env['HUAWEICLOUD_SDK_REGION']).toBe('cn-southwest-2');
+    // The knowledge base still resolves its own endpoint region, not that default.
+    const resolved = resolveConfig({}, env);
+    expect(resolved.knowledgeBases[0].region).toBe('cn-north-4');
   });
   it('forwards the platform knowledge base list to the child verbatim', () => {
     const knowledgeConfig = [

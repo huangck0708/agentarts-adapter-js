@@ -58,7 +58,7 @@ DSH（DeepSeek Harness）知识库检索插件：按平台下发的知识库清�
 | `DSH_KNOWLEDGE_BASE_ENABLED` | 否 | 总开关（`true`/`false`，默认 `true`） |
 | `DSH_KNOWLEDGE_BASE_TIMEOUT_MS` | 否 | 请求时限（毫秒，默认 `15000`，取值限制在 100 到 120000 之间） |
 | `HUAWEICLOUD_SDK_AK` / `HUAWEICLOUD_SDK_SK` / `HUAWEICLOUD_SDK_SECURITY_TOKEN` | 否 | 签名凭据，仅在本地运行时需要。在 AgentArts 运行时里无需设置，凭据来自元数据服务 |
-| `HUAWEICLOUD_SDK_REGION` | 否 | 签名用的 region，优先于 `endpoint` 主机名推导 |
+| `HUAWEICLOUD_SDK_REGION` | 否 | 签名用的 region，仅当 `endpoint` 主机名不含 region 时回退使用 |
 
 ### 本地运行
 
@@ -100,10 +100,10 @@ export HUAWEICLOUD_SDK_SK='...'
 - **签名算法**：`V11-HMAC-SHA256`，数据面已不再接受 `SDK-HMAC-SHA256`。签名器直接用 AgentArts SDK 的
   `@huaweicloud/agentarts-sdk/sdk/utils/signer-v11`，产出的签名与平台自身一致，插件不重复实现签名算法。
   凭据范围是 `<日期>/<region>/apic`，请求体以 `UNSIGNED-PAYLOAD` 标记、不参与签名。
-- **region 来源**：优先用部署侧导出的 `HUAWEICLOUD_SDK_REGION`（与 `AGENT_DOMAIN_ID` 同为环境变量）；
-  没有时取 `endpoint` 主机名里的 region
-  （`agentarts.cn-north-4.myhuaweicloud.com` 即 `cn-north-4`）。两者都没有时插件保持挂载但不注册工具，
-  日志说明缺 region：签错 region 的请求会被服务端拒绝。
+- **region 来源**：优先取 `endpoint` 主机名里的 region
+  （`agentarts.cn-north-4.myhuaweicloud.com` 即 `cn-north-4`，是请求实际到达、数据面校验的区域）；
+  主机名不含 region 时回退到部署侧导出的 `HUAWEICLOUD_SDK_REGION`（与 `AGENT_DOMAIN_ID` 同为环境变量）。
+  两者都没有时插件保持挂载但不注册工具，日志说明缺 region：签错 region 的请求会被服务端拒绝。
 - **权限要求**：用于签名的凭据需要有权调用知识库检索接口，权限不足时接口返回 403。
 - **缺少凭据时**：工具调用失败，并提示通过 SDK 凭据链或 `HUAWEICLOUD_SDK_AK`/`HUAWEICLOUD_SDK_SK`
   提供凭据。

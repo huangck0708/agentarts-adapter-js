@@ -17,8 +17,8 @@
  * or `Iam`.
  *
  * The region is needed for the V11-HMAC-SHA256 request signature. It comes from
- * `HUAWEICLOUD_SDK_REGION` and then from the endpoint host
- * (`agentarts.cn-north-4` carries `cn-north-4`).
+ * the endpoint host (`agentarts.cn-north-4` carries `cn-north-4`) and falls back
+ * to `HUAWEICLOUD_SDK_REGION` when the host names no region.
  *
  * Precedence: environment > bundle patch row > built-in defaults.
  *
@@ -38,7 +38,7 @@ const ENV_ENABLED = 'DSH_KNOWLEDGE_BASE_ENABLED'
 const ENV_CONFIG = 'DSH_KNOWLEDGE_BASE_CONFIG'
 const ENV_TIMEOUT_MS = 'DSH_KNOWLEDGE_BASE_TIMEOUT_MS'
 
-/** Deployment-provided region variable; read before the endpoint host. */
+/** Deployment-provided region variable; fallback when the endpoint host names no region. */
 export const REGION_ENV = 'HUAWEICLOUD_SDK_REGION'
 
 // ── Defaults ──
@@ -220,9 +220,11 @@ export function resolveConfig(raw, env = process.env) {
   // are alternatives, not layers to merge per knowledge base.
   const knowledgeBases = (fromEnv.length > 0 ? fromEnv : fromRow).map((entry) => ({
     ...entry,
-    // The deployment's region variable wins; the endpoint host is the region
-    // the request actually reaches.
-    region: regionFromEnv(env) || regionFromEndpoint(entry.endpoint),
+    // The endpoint host is the region the request actually reaches and the data
+    // plane validates, so it wins. The deployment region variable is only the
+    // fallback for endpoints that name no region: enabling the memory base
+    // injects a default region that must not mis-sign requests sent elsewhere.
+    region: regionFromEndpoint(entry.endpoint) || regionFromEnv(env),
   }))
 
   return {
