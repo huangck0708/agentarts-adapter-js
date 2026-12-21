@@ -1,0 +1,10 @@
+{
+    "message_id": "out-approval-1",
+    "remote_id": "remote-82",
+    "anchor": {
+        "scope": "tenant-demo/agent-a/binding-2/bot-4/chat-8/thread-3",
+        "channel": "colink",
+        "kind": "card",
+        "anchor_id": "card-72"
+    }
+}

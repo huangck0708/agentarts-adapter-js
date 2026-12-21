@@ -1,5 +1,7 @@
 # 常驻智能体 · Always-on Agent
 
+Colink 异步长任务与定时触发的[详细设计、跨模块契约、报文样例及验收计划](docs/README.md)适用于后续实现。外部协议与真实环境验证状态见[联调清单](docs/decisions/external-dependencies.md)。
+
 项目使用单个 Rust 包 `always-on-agent`。本目录的 [Cargo.toml](Cargo.toml) 统一管理依赖，[src/lib.rs](src/lib.rs) 声明 9 个业务模块。每个模块在自己的目录内维护公开接口、实现和测试。
 
 同一个包构建两个可执行程序。[`agent-runtime`](src/bin/agent-runtime.rs) 对应入站与执行沙箱，[`dispatcher`](src/bin/dispatcher.rs) 对应出站投递沙箱。当前两个入口会打印程序名、版本和职责后退出，供验证编译和打包。HTTP 监听、任务消费、数据库接入和实际投递仍待实现。
@@ -65,10 +67,10 @@ always_on_agent/
 
 | 环节 | 分工方式 |
 | --- | --- |
-| 入站与领取 | Handler 使用 `InboxWriter` 落库并通过 `Wake` 提示 Worker。Worker 使用 `InboxConsumer` 领取，丢失唤醒时补拉 |
+| 入站与领取 | 所有事件（含 Timer 到期）经 Handler 使用 `InboxWriter` 落库并通过 `Wake` 提示 Worker。Worker 使用 `InboxConsumer` 领取，丢失唤醒时补拉 |
 | 执行 | Worker 根据 Inbox 事件选择会话、合并任务，通过 `InvokeAgent` 调用 Adapter 的 `/invocations` |
 | 结算 | 模型运行期间不持有数据库事务。Worker 结算时先验证租约，使用同一事务实例完成异步结果入队和 Inbox 回写。实时帧直达或静默结束时避免重复入队 |
-| 投递与回复 | 写入方选择目标，Dispatcher 按 Agent 和序号投递并登记锚点。回调经 Handler 反查，审批答复作为 `ApprovalReply` 重新入队 |
+| 投递与回复 | 写入方选择目标，Dispatcher 按 IM 目标保序，跨目标并行，按[紧急消息规则](docs/contracts/inbox-outbox.md)处理例外。投递后登记锚点，回调经 Handler 反查，审批答复作为 `ApprovalReply` 重新入队 |
 | 日志与记忆 | `session_log` 维护可恢复的原始记录，`memory` 从记录中提取跨会话信息 |
 
 ## DSH 插件与服务接口
@@ -84,6 +86,8 @@ always_on_agent/
 [NotificationWriter](src/outbox/mod.rs) 是 Rust 服务内部的写入接口。供 `send` 跨进程调用的 HTTP 接口仍需设计和实现。
 
 ## 部署方案
+
+每个 Agent 独享入站执行和出站投递两个常驻沙箱，两个程序都只处理当前绑定的 Agent。
 
 `src/bin/` 下的两个入口后续负责加载配置、注入依赖和协调启停。业务逻辑与模块测试在对应的模块目录维护。入口通过 `always_on_agent::` 引用 [src/lib.rs](src/lib.rs) 导出的模块，例如 `always_on_agent::worker`。
 

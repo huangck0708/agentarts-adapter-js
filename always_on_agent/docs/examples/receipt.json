@@ -1,0 +1,10 @@
+{
+    "message_id": "out-report-1",
+    "remote_id": "remote-81",
+    "anchor": {
+        "scope": "tenant-demo/agent-a/binding-2/bot-4/chat-8/thread-3",
+        "channel": "colink",
+        "kind": "message",
+        "anchor_id": "remote-81"
+    }
+}

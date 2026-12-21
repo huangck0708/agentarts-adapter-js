@@ -1,0 +1,24 @@
+{
+    "agent_id": "agent-a",
+    "session_id": "session-fire-01",
+    "message_id": "out-followup-41",
+    "target_channel": "im_message",
+    "delivery_metadata": {
+        "tenant_id": "tenant-demo",
+        "provider": "colink",
+        "channel_id": "binding-2",
+        "bot_id": "bot-4",
+        "conversation_id": "chat-8",
+        "thread_id": "thread-3",
+        "sender_id": "user-9",
+        "source_message_id": "im-42"
+    },
+    "kind": "reminder",
+    "priority": "urgent",
+    "depends_on_message_id": null,
+    "seq": 4,
+    "payload": {
+        "text": "项目例会时间到了。"
+    },
+    "trace_id": "trace-fire-41"
+}

@@ -1,0 +1,20 @@
+{
+    "timer_id": "followup-41",
+    "agent_id": "agent-a",
+    "type": "followup",
+    "next_fire_at": "2026-12-21T05:00:00Z",
+    "time_zone": "Asia/Shanghai",
+    "channel_id": "binding-2",
+    "delivery_metadata": {
+        "tenant_id": "tenant-demo",
+        "provider": "colink",
+        "bot_id": "bot-4",
+        "conversation_id": "chat-8",
+        "thread_id": "thread-3",
+        "sender_id": "user-9",
+        "source_message_id": "im-42"
+    },
+    "callback_event": {
+        "text": "提醒参加项目例会"
+    }
+}

@@ -1,0 +1,30 @@
+{
+    "agent_id": "agent-a",
+    "session_id": "session-chat-01",
+    "message_id": "out-approval-1",
+    "target_channel": "im_card",
+    "delivery_metadata": {
+        "tenant_id": "tenant-demo",
+        "provider": "colink",
+        "channel_id": "binding-2",
+        "bot_id": "bot-4",
+        "conversation_id": "chat-8",
+        "thread_id": "thread-3",
+        "sender_id": "user-9",
+        "source_message_id": "im-12"
+    },
+    "kind": "approval",
+    "priority": "urgent",
+    "depends_on_message_id": null,
+    "seq": 2,
+    "payload": {
+        "text": "是否允许把待跟进项发送给项目组？",
+        "call_id": "call-6",
+        "callback_anchor_id": "card-72",
+        "authorized_approvers": [
+            "user-9"
+        ],
+        "expires_at": "2026-12-21T02:00:00Z"
+    },
+    "trace_id": "trace-reply-12"
+}

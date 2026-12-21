@@ -1,0 +1,25 @@
+{
+    "event_id": "followup-41",
+    "agent_id": "agent-a",
+    "event_type": "followup_fire",
+    "source_type": "followup",
+    "source_metadata": {
+        "tenant_id": "tenant-demo",
+        "provider": "colink",
+        "channel_id": "binding-2",
+        "bot_id": "bot-4",
+        "conversation_id": "chat-8",
+        "thread_id": "thread-3",
+        "sender_id": "user-9",
+        "source_message_id": "im-42"
+    },
+    "created_at": "2026-12-21T05:00:00Z",
+    "payload": {
+        "timer_id": "followup-41",
+        "scheduled_at": "2026-12-21T05:00:00Z",
+        "callback_event": {
+            "text": "提醒参加项目例会"
+        }
+    },
+    "trace_id": "trace-fire-41"
+}

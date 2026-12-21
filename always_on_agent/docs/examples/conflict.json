@@ -1,0 +1,6 @@
+{
+    "event_id": "im-12",
+    "code": "session_conflict",
+    "retryable": false,
+    "trace_id": "trace-reply-12"
+}

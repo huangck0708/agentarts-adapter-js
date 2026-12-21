@@ -1,0 +1,21 @@
+{
+    "timer_id": "schedule-15",
+    "agent_id": "agent-a",
+    "type": "schedule",
+    "next_fire_at": "2026-12-22T01:00:00Z",
+    "time_zone": "Asia/Shanghai",
+    "repeat_rule": "0 9 * * *",
+    "channel_id": "binding-2",
+    "delivery_metadata": {
+        "tenant_id": "tenant-demo",
+        "provider": "colink",
+        "bot_id": "bot-4",
+        "conversation_id": "chat-8",
+        "thread_id": "thread-3",
+        "sender_id": "user-9",
+        "source_message_id": "im-53"
+    },
+    "callback_event": {
+        "text": "生成每日工作简报"
+    }
+}

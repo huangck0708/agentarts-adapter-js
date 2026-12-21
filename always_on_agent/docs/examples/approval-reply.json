@@ -1,0 +1,22 @@
+{
+    "event_id": "callback-93",
+    "agent_id": "agent-a",
+    "event_type": "approval_reply",
+    "source_type": "callback",
+    "source_metadata": {
+        "tenant_id": "tenant-demo",
+        "provider": "colink",
+        "channel_id": "binding-2",
+        "bot_id": "bot-4",
+        "conversation_id": "chat-8",
+        "thread_id": "thread-3",
+        "sender_id": "user-9",
+        "source_message_id": "im-12"
+    },
+    "created_at": "2026-12-21T01:22:00Z",
+    "payload": {
+        "callback_anchor_id": "card-72",
+        "decision": "allow"
+    },
+    "trace_id": "trace-reply-93"
+}
