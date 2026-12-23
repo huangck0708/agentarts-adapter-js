@@ -5,7 +5,7 @@
 //! 409 idempotency_conflict / decision_conflict（retryable:false）；
 //! 503 commit_unknown / storage_unavailable（retryable:true）。
 
-use super::content::expected_source_type;
+use super::content::source_type_allowed;
 use super::json::{Json, write_json_string};
 use super::store::{InboxError, ScopedInboxWriter};
 use super::{EnqueueResult, Event, EventKind};
@@ -132,6 +132,13 @@ where
                 call_id: call_id.to_owned(),
             }
         }
+        // I1：Trigger 经 Handler 路径接受；与 fire 一样不得携带执行会话。
+        "trigger" => {
+            if matches!(session_field, Some(value) if !matches!(value, Json::Null)) {
+                return error_response(&InboxError::<E>::UnexpectedSession);
+            }
+            EventKind::Trigger
+        }
         "schedule_fire" | "followup_fire" => {
             // fire 事件不得携带执行会话（含空字符串）；null 视为未携带。
             if matches!(session_field, Some(value) if !matches!(value, Json::Null)) {
@@ -145,8 +152,9 @@ where
         }
         _ => return invalid("unsupported event_type"),
     };
+    // I2：用户消息/@ 允许 im|web（集合成员判定，非单值相等）。
     let source_type = match request.str_field("source_type") {
-        Some(value) if value == expected_source_type(&kind) => value.to_owned(),
+        Some(value) if source_type_allowed(&kind, value) => value.to_owned(),
         _ => return invalid("missing or mismatched source_type"),
     };
     let payload = match request.get("payload") {
@@ -289,10 +297,21 @@ mod tests {
             "{}",
             r#"{"event_id":"e1","event_type":"user_message","source_type":"im","payload":{}}"#,
             r#"{"event_id":"e1","event_type":"user_message","session_id":"s","source_type":"timer","payload":{}}"#,
-            r#"{"event_id":"e1","event_type":"trigger","source_type":"trigger","payload":{}}"#,
         ] {
             let response = futures_lite_block_on(call(&writer(Ok(EnqueueResult::Accepted)), body));
             assert_eq!(response.status, 400, "{body}");
+        }
+    }
+
+    // I1/I2：Trigger 经 Handler 接受；用户消息允许 web 来源。
+    #[test]
+    fn trigger_and_web_source_accepted() {
+        for body in [
+            r#"{"event_id":"e1","event_type":"trigger","source_type":"trigger","payload":{}}"#,
+            r#"{"event_id":"e1","event_type":"user_message","session_id":"s","source_type":"web","payload":{}}"#,
+        ] {
+            let response = futures_lite_block_on(call(&writer(Ok(EnqueueResult::Accepted)), body));
+            assert_eq!(response.status, 202, "{body}");
         }
     }
 

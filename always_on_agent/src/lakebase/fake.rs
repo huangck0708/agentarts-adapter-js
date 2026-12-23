@@ -1,14 +1,16 @@
 //! 测试替身：按 [`Statement::name`] 语义路由的内存 LakeBase（仅测试编译）。
 //!
-//! 实现每个具名 Inbox/Outbox/Ledger 语句的条件语义（ON CONFLICT、条件 UPDATE 的
-//! 影响行数、RETURNING 的显式列序）。事务采用「begin 克隆快照、commit 整体替换、
-//! rollback 丢弃」模型；`fail_next_commit` 注入一次提交失败以演练 commit-unknown 路径。
+//! 实现每个具名 Inbox/Outbox/Ledger 语句的条件语义（条件 UPDATE 的影响行数、
+//! RETURNING 的显式列序、identity 主键自增）。事务采用「begin 克隆快照、commit 整体
+//! 替换、rollback 丢弃」模型；`fail_next_commit` 注入一次提交失败以演练 commit-unknown。
 //! 它验证存储契约行为，而非 SQL 文本本身。
 //!
-//! schema 说明：outbox 无 tenant_id、无 unknown 状态；携带
-//! stable_id/attempts/next_attempt_at/dispatching/provider_message_id 与
-//! lease_owner+lease_token（uuid）。「结果未知」改道 ledger.maybe_sent；
-//! 通知会话校验用 inbox_events 存在性。
+//! schema 说明（架构师 DDL 基线）：inbox.event_id / outbox.outbox_id 为 BIGINT IDENTITY
+//! 主键（无 seq/序列/唯一键/索引）；来源 event_id 与 content_hash 存于 extra_metadata；
+//! outbox 无 stable_id（C2 不去重）、无 tenant_id、无 unknown 状态；message_id/kind/
+//! receipt_ref 存于 correlation；「结果未知」改道 ledger.maybe_sent（stable_id=outbox_id
+//! 字符串、outbox_id bigint）。B9/C1：无租约过期/续租/回收语义——单活靠「存在 processing
+//! 行」（inbox）/「NOT EXISTS dispatching」（outbox 领取语句内嵌）；lease_expires_at 仅填列。
 
 use super::{LakeBase, Row, SqlTransaction, Statement, Transaction, Value};
 use crate::inbox::json::Json;
@@ -49,13 +51,13 @@ impl fmt::Display for FakeError {
     }
 }
 
-/// 一行 inbox_events。event_id 为平台 UUID；来源 ID 与 content_hash 存于
-/// extra_metadata；seq 由数据库序列分配；lease_token 为 UUID 围栏令牌。
+/// 一行 inbox_events。event_id 为 BIGINT IDENTITY 主键；来源 ID 与 content_hash 存于
+/// extra_metadata；dedup_key 为普通列（无唯一键，幂等靠应用层 SELECT-then-INSERT）；
+/// lease_token 为 UUID 围栏令牌；lease_expires_at 仅占位（B9 无过期语义）。
 #[derive(Debug, Clone)]
 pub struct InboxRow {
     pub agent_id: String,
-    pub seq: i64,
-    pub event_id: String,
+    pub event_id: i64,
     pub dedup_key: String,
     pub event_type: String,
     pub session_id: Option<String>,
@@ -77,18 +79,16 @@ pub struct InboxRow {
     pub extra_metadata: Vec<u8>,
 }
 
-/// 一行 outbox_messages（每 Agent 串行投递）。stable_id 为原始 message_id；
-/// kind 与 receipt_ref 存于 correlation；target_ref（text）为结构化目标引用；
-/// remote_id 映射 provider_message_id；dead_reason 并入 last_error；
-/// 无 tenant_id、无 unknown 状态；无 ordering_key/priority/depends_on_message_id 叠加（每 Agent 串行）。
+/// 一行 outbox_messages（每 Agent 串行投递）。outbox_id 为 BIGINT IDENTITY 主键；
+/// C2 不去重（无 stable_id）；message_id/kind/receipt_ref 存于 correlation；
+/// target_ref（text）由通道目标直接派生；remote_id 映射 provider_message_id；
+/// dead_reason 并入 last_error；无 tenant_id、无 unknown 状态；无排序叠加层。
 #[derive(Debug, Clone)]
 pub struct OutboxRow {
-    pub outbox_id: String,
+    pub outbox_id: i64,
     pub agent_id: String,
-    pub seq: i64,
-    pub event_id: Option<String>,
+    pub event_id: Option<i64>,
     pub session_id: String,
-    pub stable_id: String,
     pub target_channel: String,
     pub target_ref: Option<String>,
     pub correlation: Vec<u8>,
@@ -108,7 +108,8 @@ pub struct OutboxRow {
 }
 
 /// 一行 ledger。outbox 投递副作用用 effect_type = "outbox_delivery"、
-/// stable_id = outbox.stable_id；status 为 sending/sent/maybe_sent/failed 之一。
+/// stable_id = outbox_id 的字符串形式（每 outbox 行唯一）；outbox_id 为 bigint 逻辑关联；
+/// status 为 sending/sent/maybe_sent/failed 之一。
 #[derive(Debug, Clone)]
 pub struct LedgerRow {
     pub ledger_id: String,
@@ -116,7 +117,7 @@ pub struct LedgerRow {
     pub effect_type: String,
     pub stable_id: String,
     pub status: String,
-    pub outbox_id: Option<String>,
+    pub outbox_id: Option<i64>,
     pub provider_message_id: Option<String>,
     pub attempts: i64,
     pub lease_owner: Option<String>,
@@ -131,16 +132,17 @@ pub struct LedgerRow {
 #[derive(Debug, Clone, Default)]
 pub struct FakeState {
     pub inbox: Vec<InboxRow>,
-    pub inbox_seq: i64,
+    /// Inbox IDENTITY 主键计数器（模拟 event_id GENERATED ALWAYS AS IDENTITY；全局自增）。
+    pub inbox_identity: i64,
     pub outbox: Vec<OutboxRow>,
-    /// Outbox 全局自增序列计数器（模拟 outbox_messages_seq；跨 Agent 全局唯一）。
-    pub outbox_seq: i64,
+    /// Outbox IDENTITY 主键计数器（模拟 outbox_id GENERATED ALWAYS AS IDENTITY；全局自增）。
+    pub outbox_identity: i64,
     pub ledger: Vec<LedgerRow>,
-    /// 平台 UUID 主键铸造计数器（inbox.event_id / outbox_id / ledger_id 共享以保证唯一）。
+    /// ledger_id UUID 主键铸造计数器（真实库默认 gen_random_uuid）。
     pub uuid_seq: u64,
 }
 
-/// 由单调种子铸造确定性 UUID v4 字符串（伪造平台主键；真实库默认 gen_random_uuid）。
+/// 由单调种子铸造确定性 UUID v4 字符串（伪造 ledger_id；真实库默认 gen_random_uuid）。
 fn fake_uuid(seed: u64) -> String {
     let mut bytes = [0u8; 16];
     bytes[0..8].copy_from_slice(&seed.to_be_bytes());
@@ -160,7 +162,6 @@ fn fake_uuid(seed: u64) -> String {
 
 /// jsonb 合并（correlation || patch）：patch 成员覆盖 base 中同名 key。
 fn merge_json(base: &[u8], patch: &[u8]) -> Vec<u8> {
-    use crate::inbox::json::Json;
     let mut map = Json::parse(base)
         .ok()
         .and_then(|j| j.as_object().cloned())
@@ -205,17 +206,13 @@ impl FakeDb {
 
     /// 会话存在性种子：session_catalog 已移除，故通知会话校验改用 inbox_events
     /// (agent, session) 存在性。此辅助推入一条最小 inbox 事件，表示「该会话有 inbox
-    /// 活动」。关闭态无数据来源（session_log 状态缝缺口）。
+    /// 活动」。关闭态无数据来源（session_log 状态缝缺口，O5 待决）。
     pub fn seed_session(&self, agent_id: &str, session_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // 全局自增序列（跨 Agent 唯一、同 Agent 内单调）。
-        state.inbox_seq += 1;
-        let seq = state.inbox_seq;
-        state.uuid_seq += 1;
-        let event_id = fake_uuid(state.uuid_seq);
+        state.inbox_identity += 1;
+        let event_id = state.inbox_identity;
         state.inbox.push(InboxRow {
             agent_id: agent_id.to_owned(),
-            seq,
             event_id,
             dedup_key: format!("session-seed:{session_id}"),
             event_type: "user_message".into(),
@@ -313,7 +310,7 @@ fn json_bytes(params: &[Value], index: usize) -> Vec<u8> {
         .to_vec()
 }
 
-fn seq_array(params: &[Value], index: usize) -> Vec<i64> {
+fn id_array(params: &[Value], index: usize) -> Vec<i64> {
     match &params[index] {
         Value::BigIntArray(values) => values.clone(),
         other => panic!("param {index} not bigint array: {other:?}"),
@@ -328,41 +325,46 @@ fn opt_text_value(value: &Option<String>) -> Value {
     value.as_deref().map(Value::text).unwrap_or(Value::Null)
 }
 
+fn opt_bigint_value(value: Option<i64>) -> Value {
+    value.map(Value::BigInt).unwrap_or(Value::Null)
+}
+
 /// 从 approval_reply 事件载荷提取 call_id（用于审批冲突读回）。
 fn payload_call_id(payload: &[u8]) -> Option<String> {
-    crate::inbox::json::Json::parse(payload)
+    Json::parse(payload)
         .ok()
         .and_then(|j| j.str_field("call_id").map(str::to_owned))
 }
 
 /// 从 extra_metadata 提取来源侧 event_id（用于运维列表）。
 fn extra_source_event_id(extra: &[u8]) -> String {
-    crate::inbox::json::Json::parse(extra)
+    Json::parse(extra)
         .ok()
         .and_then(|j| j.str_field("source_event_id").map(str::to_owned))
         .unwrap_or_default()
 }
 
 impl FakeTx {
-    fn inbox_rows_mut(&mut self, agent: &str, seqs: &[i64]) -> Vec<&mut InboxRow> {
+    fn inbox_rows_mut(&mut self, agent: &str, event_ids: &[i64]) -> Vec<&mut InboxRow> {
         self.state
             .inbox
             .iter_mut()
-            .filter(|row| row.agent_id == agent && seqs.contains(&row.seq))
+            .filter(|row| row.agent_id == agent && event_ids.contains(&row.event_id))
             .collect()
     }
 
-    fn outbox_row_mut(&mut self, agent: &str, seq: i64) -> Option<&mut OutboxRow> {
+    fn outbox_row_mut(&mut self, agent: &str, outbox_id: i64) -> Option<&mut OutboxRow> {
         self.state
             .outbox
             .iter_mut()
-            .find(|row| row.agent_id == agent && row.seq == seq)
+            .find(|row| row.agent_id == agent && row.outbox_id == outbox_id)
     }
 
+    /// LEASE_MESSAGE / SELECT_BY_OUTBOX_ID_FULL 的 RETURNING 列序：
+    /// outbox_id, session_id, target_channel, correlation, payload。
     fn lease_outbox_row(row: &OutboxRow) -> Row {
         Row(vec![
-            Value::BigInt(row.seq),
-            Value::text(&row.stable_id),
+            Value::BigInt(row.outbox_id),
             Value::text(&row.session_id),
             Value::text(&row.target_channel),
             Value::json(row.correlation.clone()),
@@ -377,7 +379,7 @@ impl FakeTx {
         agent: &str,
         stable_id: &str,
         status: &str,
-        outbox_id: Option<String>,
+        outbox_id: Option<i64>,
         provider_message_id: Option<String>,
         attempts: i64,
         last_error: Option<String>,
@@ -420,11 +422,11 @@ impl FakeTx {
         }
     }
 
-    fn ledger_exists_maybe_sent(&self, agent: &str, stable_id: &str) -> bool {
+    fn ledger_exists_maybe_sent(&self, agent: &str, outbox_id: i64) -> bool {
         self.state.ledger.iter().any(|l| {
             l.agent_id == agent
                 && l.effect_type == "outbox_delivery"
-                && l.stable_id == stable_id
+                && l.outbox_id == Some(outbox_id)
                 && l.status == "maybe_sent"
         })
     }
@@ -432,7 +434,7 @@ impl FakeTx {
     fn dispatch(&mut self, statement: Statement) -> Result<(u64, Vec<Row>), FakeError> {
         let p = &statement.params;
         match statement.name {
-            // ---- inbox ----
+            // ---- inbox（event_id IDENTITY 主键；无 seq/唯一键；幂等靠应用层先读后写）----
             "inbox.insert_event" => {
                 let agent = text(p, 0);
                 let event_type = text(p, 1);
@@ -446,22 +448,12 @@ impl FakeTx {
                 let available_at = micros(p, 9);
                 let created_at = micros(p, 10);
                 let extra_metadata = json_bytes(p, 11);
-                let duplicate = self
-                    .state
-                    .inbox
-                    .iter()
-                    .any(|row| row.agent_id == agent && row.dedup_key == dedup_key);
-                if duplicate {
-                    return Ok((0, Vec::new()));
-                }
-                // DB 自增序列 inbox_events_seq 赋默认值（全局唯一、同 Agent 内单调）。
-                self.state.inbox_seq += 1;
-                let seq = self.state.inbox_seq;
-                self.state.uuid_seq += 1;
-                let event_id = fake_uuid(self.state.uuid_seq);
+                // C2/L1：无 ON CONFLICT（无唯一键）；判重由 store 先 SELECT_BY_KEY 完成。
+                // event_id 由 IDENTITY 默认值分配（全局自增、同 Agent 内单调）。
+                self.state.inbox_identity += 1;
+                let event_id = self.state.inbox_identity;
                 self.state.inbox.push(InboxRow {
                     agent_id: agent,
-                    seq,
                     event_id,
                     dedup_key,
                     event_type,
@@ -483,7 +475,7 @@ impl FakeTx {
                     processed_at: None,
                     extra_metadata,
                 });
-                Ok((1, vec![Row(vec![Value::BigInt(seq)])]))
+                Ok((1, vec![Row(vec![Value::BigInt(event_id)])]))
             }
             "inbox.select_event_by_key" => {
                 let (agent, dedup_key) = (text(p, 0), text(p, 1));
@@ -494,7 +486,7 @@ impl FakeTx {
                     .filter(|row| row.agent_id == agent && row.dedup_key == dedup_key)
                     .map(|row| {
                         Row(vec![
-                            Value::BigInt(row.seq),
+                            Value::BigInt(row.event_id),
                             Value::json(row.extra_metadata.clone()),
                         ])
                     })
@@ -514,7 +506,7 @@ impl FakeTx {
                             && payload_call_id(&row.payload).as_deref() == Some(call_id.as_str())
                     })
                     .collect();
-                matches.sort_by_key(|row| row.seq);
+                matches.sort_by_key(|row| row.event_id);
                 let rows = matches
                     .first()
                     .map(|row| vec![Row(vec![Value::json(row.payload.clone())])])
@@ -522,13 +514,13 @@ impl FakeTx {
                 Ok((0, rows))
             }
             "inbox.select_active_lease" => {
-                // 与实现一致：任何未过期 processing 租约都阻塞（不看持有者）。
-                let (agent, now) = (text(p, 0), micros(p, 1));
-                let active = self.state.inbox.iter().any(|row| {
-                    row.agent_id == agent
-                        && row.status == "processing"
-                        && row.lease_expires_at.map(|v| v > now).unwrap_or(false)
-                });
+                // B9：任何 processing 行都阻塞（无过期条件、不看持有者）。仅 agent 参数。
+                let agent = text(p, 0);
+                let active = self
+                    .state
+                    .inbox
+                    .iter()
+                    .any(|row| row.agent_id == agent && row.status == "processing");
                 let rows = if active {
                     vec![Row(vec![Value::BigInt(1)])]
                 } else {
@@ -546,13 +538,36 @@ impl FakeTx {
                         row.agent_id == agent && row.status == "pending" && row.available_at <= now
                     })
                     .collect();
-                rows.sort_by_key(|row| (row.priority, row.seq));
+                rows.sort_by_key(|row| (row.priority, row.event_id));
                 rows.truncate(limit.max(0) as usize);
+                // I5 最小候选列：event_id, event_type, session_id, source_metadata。
                 let rows = rows
                     .into_iter()
                     .map(|row| {
                         Row(vec![
-                            Value::BigInt(row.seq),
+                            Value::BigInt(row.event_id),
+                            Value::text(&row.event_type),
+                            opt_text_value(&row.session_id),
+                            Value::json(row.source_metadata.clone()),
+                        ])
+                    })
+                    .collect();
+                Ok((0, rows))
+            }
+            "inbox.select_events_by_id" => {
+                let (agent, event_ids) = (text(p, 0), id_array(p, 1));
+                let mut rows: Vec<&InboxRow> = self
+                    .state
+                    .inbox
+                    .iter()
+                    .filter(|row| row.agent_id == agent && event_ids.contains(&row.event_id))
+                    .collect();
+                rows.sort_by_key(|row| (row.priority, row.event_id));
+                let rows = rows
+                    .into_iter()
+                    .map(|row| {
+                        Row(vec![
+                            Value::BigInt(row.event_id),
                             Value::text(&row.event_type),
                             opt_text_value(&row.session_id),
                             Value::text(&row.source_type),
@@ -567,14 +582,29 @@ impl FakeTx {
             }
             "inbox.mark_processing" => {
                 let (agent, worker, token) = (text(p, 0), text(p, 1), text(p, 2));
-                let (expires, now, seqs) = (micros(p, 3), micros(p, 4), seq_array(p, 5));
+                let (now, event_ids, batch_size) = (micros(p, 3), id_array(p, 4), int(p, 5));
+                // 全有或全无计数守卫：仅当选中 event_id 全部仍 pending 时整批标记。
+                let pending_count = self
+                    .state
+                    .inbox
+                    .iter()
+                    .filter(|row| {
+                        row.agent_id == agent
+                            && event_ids.contains(&row.event_id)
+                            && row.status == "pending"
+                    })
+                    .count() as i64;
+                if pending_count != batch_size {
+                    // 竞争失败：无部分标记残留。
+                    return Ok((0, Vec::new()));
+                }
                 let mut affected = 0;
-                for row in self.inbox_rows_mut(&agent, &seqs) {
+                for row in self.inbox_rows_mut(&agent, &event_ids) {
                     if row.status == "pending" {
                         row.status = "processing".into();
                         row.lease_owner = Some(worker.clone());
                         row.lease_token = Some(token.clone());
-                        row.lease_expires_at = Some(expires);
+                        // B9：不写 lease_expires_at。
                         row.updated_at = now;
                         affected += 1;
                     }
@@ -582,13 +612,13 @@ impl FakeTx {
                 Ok((affected, Vec::new()))
             }
             "inbox.complete" => {
-                let (agent, seqs) = (text(p, 0), seq_array(p, 1));
+                let (agent, event_ids) = (text(p, 0), id_array(p, 1));
                 let (now, token) = (micros(p, 2), text(p, 3));
                 let mut affected = 0;
-                for row in self.inbox_rows_mut(&agent, &seqs) {
+                for row in self.inbox_rows_mut(&agent, &event_ids) {
+                    // B9：仅 processing + lease_token 围栏（无过期条件）。
                     if row.status == "processing"
                         && row.lease_token.as_deref() == Some(token.as_str())
-                        && row.lease_expires_at.map(|v| v > now).unwrap_or(false)
                     {
                         row.status = "done".into();
                         row.processed_at = Some(now);
@@ -598,27 +628,11 @@ impl FakeTx {
                 }
                 Ok((affected, Vec::new()))
             }
-            "inbox.renew_events" => {
-                let (agent, seqs) = (text(p, 0), seq_array(p, 1));
-                let (expires, now, token) = (micros(p, 2), micros(p, 3), text(p, 4));
-                let mut affected = 0;
-                for row in self.inbox_rows_mut(&agent, &seqs) {
-                    if row.status == "processing"
-                        && row.lease_token.as_deref() == Some(token.as_str())
-                        && row.lease_expires_at.map(|v| v > now).unwrap_or(false)
-                    {
-                        row.lease_expires_at = Some(expires);
-                        row.updated_at = now;
-                        affected += 1;
-                    }
-                }
-                Ok((affected, Vec::new()))
-            }
             "inbox.fail_events" => {
-                let (agent, seqs) = (text(p, 0), seq_array(p, 1));
+                let (agent, event_ids) = (text(p, 0), id_array(p, 1));
                 let (reason, now, token) = (text(p, 2), micros(p, 3), text(p, 4));
                 let mut affected = 0;
-                for row in self.inbox_rows_mut(&agent, &seqs) {
+                for row in self.inbox_rows_mut(&agent, &event_ids) {
                     if row.status == "processing"
                         && row.lease_token.as_deref() == Some(token.as_str())
                     {
@@ -631,39 +645,10 @@ impl FakeTx {
                 }
                 Ok((affected, Vec::new()))
             }
-            "inbox.recover_expired_failed" | "inbox.recover_expired_pending" => {
-                let to_failed = statement.name == "inbox.recover_expired_failed";
-                let (now, max_attempts) = (micros(p, 0), int(p, 1));
-                let mut affected = 0;
-                for row in &mut self.state.inbox {
-                    if row.status != "processing" {
-                        continue;
-                    }
-                    let expired = row.lease_expires_at.map(|v| v <= now).unwrap_or(false);
-                    let over = row.attempts >= max_attempts;
-                    if expired && over == to_failed {
-                        if to_failed {
-                            row.status = "failed".into();
-                            row.last_error = Some("max_attempts_exceeded".into());
-                            row.processed_at = Some(now);
-                        } else {
-                            row.status = "pending".into();
-                            row.attempts += 1;
-                            row.available_at = now;
-                        }
-                        row.lease_owner = None;
-                        row.lease_token = None;
-                        row.lease_expires_at = None;
-                        row.updated_at = now;
-                        affected += 1;
-                    }
-                }
-                Ok((affected, Vec::new()))
-            }
             "inbox.replay_event" => {
-                let (agent, now, seq) = (text(p, 0), micros(p, 1), int(p, 2));
+                let (agent, now, event_id) = (text(p, 0), micros(p, 1), int(p, 2));
                 let mut affected = 0;
-                for row in self.inbox_rows_mut(&agent, &[seq]) {
+                for row in self.inbox_rows_mut(&agent, &[event_id]) {
                     if row.status == "failed" {
                         row.status = "pending".into();
                         row.lease_owner = None;
@@ -692,13 +677,13 @@ impl FakeTx {
                                 .unwrap_or(true)
                     })
                     .collect();
-                rows.sort_by_key(|row| row.seq);
+                rows.sort_by_key(|row| row.event_id);
                 rows.truncate(limit.max(0) as usize);
                 let rows = rows
                     .into_iter()
                     .map(|row| {
                         Row(vec![
-                            Value::BigInt(row.seq),
+                            Value::BigInt(row.event_id),
                             Value::text(extra_source_event_id(&row.extra_metadata)),
                             Value::text(&row.event_type),
                             opt_text_value(&row.session_id),
@@ -710,39 +695,26 @@ impl FakeTx {
                     .collect();
                 Ok((0, rows))
             }
-            // ---- outbox（无 tenant_id；lease_token 为 uuid）----
+            // ---- outbox（outbox_id IDENTITY 主键；C2 不去重；lease_token uuid）----
             "outbox.insert_message" => {
                 let agent = text(p, 0);
-                let stable_id = text(p, 2);
-                let duplicate = self
-                    .state
-                    .outbox
-                    .iter()
-                    .any(|row| row.agent_id == agent && row.stable_id == stable_id);
-                if duplicate {
-                    return Ok((0, Vec::new()));
-                }
-                // DB 自增序列 outbox_messages_seq 赋默认值（全局唯一、同 Agent 内单调）。
-                self.state.outbox_seq += 1;
-                let seq = self.state.outbox_seq;
-                self.state.uuid_seq += 1;
-                let outbox_id = fake_uuid(self.state.uuid_seq);
-                let now = micros(p, 9);
+                // C2：无 stable_id、无 ON CONFLICT；每次入队建新消息行。
+                self.state.outbox_identity += 1;
+                let outbox_id = self.state.outbox_identity;
+                let now = micros(p, 8);
                 self.state.outbox.push(OutboxRow {
                     outbox_id,
                     agent_id: agent,
-                    seq,
                     event_id: None,
                     session_id: text(p, 1),
-                    stable_id,
-                    target_channel: text(p, 3),
-                    target_ref: opt_text(p, 4),
-                    correlation: json_bytes(p, 5),
-                    payload: json_bytes(p, 6),
+                    target_channel: text(p, 2),
+                    target_ref: opt_text(p, 3),
+                    correlation: json_bytes(p, 4),
+                    payload: json_bytes(p, 5),
                     status: "pending".into(),
                     attempts: 0,
-                    max_attempts: int(p, 7),
-                    next_attempt_at: Some(micros(p, 8)),
+                    max_attempts: int(p, 6),
+                    next_attempt_at: Some(micros(p, 7)),
                     lease_owner: None,
                     lease_token: None,
                     lease_expires_at: None,
@@ -752,25 +724,10 @@ impl FakeTx {
                     updated_at: now,
                     dispatched_at: None,
                 });
-                Ok((1, vec![Row(vec![Value::BigInt(seq)])]))
-            }
-            "outbox.claim_dispatching" => {
-                let agent = text(p, 0);
-                let in_flight = self
-                    .state
-                    .outbox
-                    .iter()
-                    .any(|row| row.agent_id == agent && row.status == "dispatching");
-                let rows = if in_flight {
-                    vec![Row(vec![Value::BigInt(1)])]
-                } else {
-                    Vec::new()
-                };
-                Ok((0, rows))
+                Ok((1, vec![Row(vec![Value::BigInt(outbox_id)])]))
             }
             "outbox.claim_candidates" => {
                 let agent = text(p, 0);
-                // LIMIT $2：历史积压不整表加载（与 store.rs 的 CLAIM_SCAN_LIMIT 对齐）。
                 let limit = int(p, 1).max(0) as usize;
                 let mut rows: Vec<&OutboxRow> = self
                     .state
@@ -778,14 +735,14 @@ impl FakeTx {
                     .iter()
                     .filter(|row| row.agent_id == agent && row.status == "pending")
                     .collect();
-                rows.sort_by_key(|row| row.seq);
+                rows.sort_by_key(|row| row.outbox_id);
+                // 列序：outbox_id, status, attempts, next_attempt_at。
                 let rows = rows
                     .into_iter()
                     .take(limit)
                     .map(|row| {
                         Row(vec![
-                            Value::BigInt(row.seq),
-                            Value::text(&row.stable_id),
+                            Value::BigInt(row.outbox_id),
                             Value::text(&row.status),
                             Value::BigInt(row.attempts),
                             opt_ts_value(row.next_attempt_at),
@@ -794,9 +751,10 @@ impl FakeTx {
                     .collect();
                 Ok((0, rows))
             }
-            "outbox.mark_dead_by_seq" => {
-                let (agent, reason, now, seq) = (text(p, 0), text(p, 1), micros(p, 2), int(p, 3));
-                let affected = match self.outbox_row_mut(&agent, seq) {
+            "outbox.mark_dead_by_outbox_id" => {
+                let (agent, reason, now, outbox_id) =
+                    (text(p, 0), text(p, 1), micros(p, 2), int(p, 3));
+                let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row) if row.status == "pending" => {
                         row.status = "dead".into();
                         row.last_error = Some(reason);
@@ -809,9 +767,8 @@ impl FakeTx {
             }
             "outbox.lease_message" => {
                 let (agent, worker, token) = (text(p, 0), text(p, 1), text(p, 2));
-                let (expires, now, seq) = (micros(p, 3), micros(p, 4), int(p, 5));
-                // one_dispatching_per_agent：若该 Agent 已有 dispatching 行，
-                // 唯一索引拒绝本次领取（模拟 UNIQUE(agent_id) WHERE status='dispatching'）。
+                let (expires, now, outbox_id) = (micros(p, 3), micros(p, 4), int(p, 5));
+                // O1：内嵌 NOT EXISTS dispatching 子查询保证每 Agent 单活（无唯一索引）。
                 if self
                     .state
                     .outbox
@@ -820,7 +777,7 @@ impl FakeTx {
                 {
                     return Ok((0, Vec::new()));
                 }
-                let Some(row) = self.outbox_row_mut(&agent, seq) else {
+                let Some(row) = self.outbox_row_mut(&agent, outbox_id) else {
                     return Ok((0, Vec::new()));
                 };
                 if row.status != "pending" {
@@ -829,17 +786,18 @@ impl FakeTx {
                 row.status = "dispatching".into();
                 row.lease_owner = Some(worker);
                 row.lease_token = Some(token);
+                // lease_expires_at 仅满足 dispatching CHECK（B9 无过期语义）。
                 row.lease_expires_at = Some(expires);
                 row.updated_at = now;
                 Ok((1, vec![Self::lease_outbox_row(row)]))
             }
             "outbox.mark_delivered" => {
-                let (agent, seq, now, token) = (text(p, 0), int(p, 1), micros(p, 2), text(p, 3));
-                let affected = match self.outbox_row_mut(&agent, seq) {
+                let (agent, outbox_id, now, token) =
+                    (text(p, 0), int(p, 1), micros(p, 2), text(p, 3));
+                let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
                         if row.status == "dispatching"
-                            && row.lease_token.as_deref() == Some(token.as_str())
-                            && row.lease_expires_at.map(|v| v > now).unwrap_or(false) =>
+                            && row.lease_token.as_deref() == Some(token.as_str()) =>
                     {
                         row.status = "done".into();
                         row.dispatched_at = Some(now);
@@ -854,13 +812,13 @@ impl FakeTx {
                 Ok((affected, Vec::new()))
             }
             "outbox.mark_delivered_with_receipt" => {
-                let (agent, seq, now, token) = (text(p, 0), int(p, 1), micros(p, 2), text(p, 3));
+                let (agent, outbox_id, now, token) =
+                    (text(p, 0), int(p, 1), micros(p, 2), text(p, 3));
                 let (provider, receipt_json) = (text(p, 4), json_bytes(p, 5));
-                let affected = match self.outbox_row_mut(&agent, seq) {
+                let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
                         if row.status == "dispatching"
-                            && row.lease_token.as_deref() == Some(token.as_str())
-                            && row.lease_expires_at.map(|v| v > now).unwrap_or(false) =>
+                            && row.lease_token.as_deref() == Some(token.as_str()) =>
                     {
                         row.status = "done".into();
                         row.dispatched_at = Some(now);
@@ -877,14 +835,14 @@ impl FakeTx {
                 Ok((affected, Vec::new()))
             }
             "outbox.select_attempt" => {
-                let (agent, seq, token) = (text(p, 0), int(p, 1), text(p, 2));
+                let (agent, outbox_id, token) = (text(p, 0), int(p, 1), text(p, 2));
                 let rows = self
                     .state
                     .outbox
                     .iter()
                     .filter(|row| {
                         row.agent_id == agent
-                            && row.seq == seq
+                            && row.outbox_id == outbox_id
                             && row.status == "dispatching"
                             && row.lease_token.as_deref() == Some(token.as_str())
                     })
@@ -893,14 +851,13 @@ impl FakeTx {
                 Ok((0, rows))
             }
             "outbox.retry_pending" => {
-                let (agent, seq) = (text(p, 0), int(p, 1));
+                let (agent, outbox_id) = (text(p, 0), int(p, 1));
                 let (retry_at, error, now, token) =
                     (micros(p, 2), text(p, 3), micros(p, 4), text(p, 5));
-                let affected = match self.outbox_row_mut(&agent, seq) {
+                let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
                         if row.status == "dispatching"
-                            && row.lease_token.as_deref() == Some(token.as_str())
-                            && row.lease_expires_at.map(|v| v > now).unwrap_or(false) =>
+                            && row.lease_token.as_deref() == Some(token.as_str()) =>
                     {
                         row.status = "pending".into();
                         row.attempts += 1;
@@ -917,13 +874,12 @@ impl FakeTx {
                 Ok((affected, Vec::new()))
             }
             "outbox.dead_from_dispatching" => {
-                let (agent, seq, reason, now, token) =
+                let (agent, outbox_id, reason, now, token) =
                     (text(p, 0), int(p, 1), text(p, 2), micros(p, 3), text(p, 4));
-                let affected = match self.outbox_row_mut(&agent, seq) {
+                let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
                         if row.status == "dispatching"
-                            && row.lease_token.as_deref() == Some(token.as_str())
-                            && row.lease_expires_at.map(|v| v > now).unwrap_or(false) =>
+                            && row.lease_token.as_deref() == Some(token.as_str()) =>
                     {
                         row.status = "dead".into();
                         row.last_error = Some(reason);
@@ -939,9 +895,9 @@ impl FakeTx {
                 Ok((affected, Vec::new()))
             }
             "outbox.mark_dead" => {
-                let (agent, seq, reason, now, token) =
+                let (agent, outbox_id, reason, now, token) =
                     (text(p, 0), int(p, 1), text(p, 2), micros(p, 3), text(p, 4));
-                let affected = match self.outbox_row_mut(&agent, seq) {
+                let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
                         if (row.status == "dispatching"
                             && row.lease_token.as_deref() == Some(token.as_str()))
@@ -959,34 +915,11 @@ impl FakeTx {
                 };
                 Ok((affected, Vec::new()))
             }
-            "outbox.renew" => {
-                let (agent, seq, expires, now, token) = (
-                    text(p, 0),
-                    int(p, 1),
-                    micros(p, 2),
-                    micros(p, 3),
-                    text(p, 4),
-                );
-                let affected = match self.outbox_row_mut(&agent, seq) {
-                    Some(row)
-                        if row.status == "dispatching"
-                            && row.lease_token.as_deref() == Some(token.as_str())
-                            && row.lease_expires_at.map(|v| v > now).unwrap_or(false) =>
-                    {
-                        row.lease_expires_at = Some(expires);
-                        row.updated_at = now;
-                        1
-                    }
-                    _ => 0,
-                };
-                Ok((affected, Vec::new()))
-            }
             "outbox.mark_unknown" => {
                 // outbox 保持 dispatching（保留租约，阻塞同一 Agent）；只记录 last_error。
-                // attempts 只计实际投递尝试，状态记账不消耗发送预算（与实现一致）。
-                let (agent, seq, reason, now, token) =
+                let (agent, outbox_id, reason, now, token) =
                     (text(p, 0), int(p, 1), text(p, 2), micros(p, 3), text(p, 4));
-                let affected = match self.outbox_row_mut(&agent, seq) {
+                let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
                         if row.status == "dispatching"
                             && row.lease_token.as_deref() == Some(token.as_str()) =>
@@ -1000,16 +933,15 @@ impl FakeTx {
                 Ok((affected, Vec::new()))
             }
             "outbox.select_for_ledger" => {
-                let (agent, seq) = (text(p, 0), int(p, 1));
+                let (agent, outbox_id) = (text(p, 0), int(p, 1));
+                // 列序：attempts, provider_message_id（stable_id/outbox_id 由 delivery.seq 派生）。
                 let rows = self
                     .state
                     .outbox
                     .iter()
-                    .filter(|row| row.agent_id == agent && row.seq == seq)
+                    .filter(|row| row.agent_id == agent && row.outbox_id == outbox_id)
                     .map(|row| {
                         Row(vec![
-                            Value::text(&row.stable_id),
-                            Value::text(&row.outbox_id),
                             Value::BigInt(row.attempts),
                             opt_text_value(&row.provider_message_id),
                         ])
@@ -1017,32 +949,33 @@ impl FakeTx {
                     .collect();
                 Ok((0, rows))
             }
-            "outbox.select_by_stable_id_full" => {
-                let (agent, stable_id) = (text(p, 0), text(p, 1));
+            "outbox.select_by_outbox_id_full" => {
+                let (agent, outbox_id) = (text(p, 0), int(p, 1));
                 let rows = self
                     .state
                     .outbox
                     .iter()
-                    .filter(|row| row.agent_id == agent && row.stable_id == stable_id)
+                    .filter(|row| row.agent_id == agent && row.outbox_id == outbox_id)
                     .map(Self::lease_outbox_row)
                     .collect();
                 Ok((0, rows))
             }
             "outbox.select_updated_at" => {
-                let (agent, stable_id) = (text(p, 0), text(p, 1));
+                let (agent, outbox_id) = (text(p, 0), int(p, 1));
                 let rows = self
                     .state
                     .outbox
                     .iter()
-                    .filter(|row| row.agent_id == agent && row.stable_id == stable_id)
+                    .filter(|row| row.agent_id == agent && row.outbox_id == outbox_id)
                     .map(|row| Row(vec![Value::TimestampMicros(row.updated_at)]))
                     .collect();
                 Ok((0, rows))
             }
             "outbox.resolve_delivered" => {
-                let (agent, seq, now, provider) = (text(p, 0), int(p, 1), micros(p, 2), text(p, 3));
+                let (agent, outbox_id, now, provider) =
+                    (text(p, 0), int(p, 1), micros(p, 2), text(p, 3));
                 let receipt_json = json_bytes(p, 4);
-                let affected = match self.outbox_row_mut(&agent, seq) {
+                let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row) => {
                         row.status = "done".into();
                         row.dispatched_at = Some(now);
@@ -1059,15 +992,14 @@ impl FakeTx {
                 Ok((affected, Vec::new()))
             }
             "outbox.resolve_not_sent" => {
-                let (agent, seq, now) = (text(p, 0), int(p, 1), micros(p, 2));
-                // 真库 next_attempt_at 是 NOT NULL；Fake 显式拒绝 NULL，避免测试替身
-                // 容忍真库必然失败的写法（P0-2 的回归保护）。
+                let (agent, outbox_id, now) = (text(p, 0), int(p, 1), micros(p, 2));
+                // 真库 next_attempt_at 是 NOT NULL；Fake 显式拒绝 NULL（P0-2 回归保护）。
                 if p.get(2).map(|value| value.is_null()).unwrap_or(true) {
                     return Err(FakeError(
                         "outbox.resolve_not_sent: next_attempt_at violated NOT NULL".into(),
                     ));
                 }
-                let affected = match self.outbox_row_mut(&agent, seq) {
+                let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row) => {
                         row.status = "pending".into();
                         row.next_attempt_at = Some(now);
@@ -1082,8 +1014,9 @@ impl FakeTx {
                 Ok((affected, Vec::new()))
             }
             "outbox.resolve_dead" => {
-                let (agent, seq, reason, now) = (text(p, 0), int(p, 1), text(p, 2), micros(p, 3));
-                let affected = match self.outbox_row_mut(&agent, seq) {
+                let (agent, outbox_id, reason, now) =
+                    (text(p, 0), int(p, 1), text(p, 2), micros(p, 3));
+                let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row) => {
                         row.status = "dead".into();
                         row.last_error = Some(reason);
@@ -1097,71 +1030,10 @@ impl FakeTx {
                 };
                 Ok((affected, Vec::new()))
             }
-            "outbox.recover_expired_dispatching" => {
-                // 复合：过期 dispatching 且尚无 ledger.maybe_sent
-                // -> 建 ledger.maybe_sent + outbox.last_error；outbox 保持 dispatching（保留租约）。
-                let now = micros(p, 0);
-                let targets: Vec<(String, String, String, i64)> = self
-                    .state
-                    .outbox
-                    .iter()
-                    .filter(|row| {
-                        row.status == "dispatching"
-                            && row.lease_expires_at.map(|v| v <= now).unwrap_or(false)
-                            && !self.ledger_exists_maybe_sent(&row.agent_id, &row.stable_id)
-                    })
-                    .map(|row| {
-                        (
-                            row.agent_id.clone(),
-                            row.stable_id.clone(),
-                            row.outbox_id.clone(),
-                            row.attempts,
-                        )
-                    })
-                    .collect();
-                let mut affected = 0;
-                for (agent, stable_id, outbox_id, attempts) in targets {
-                    if let Some(row) = self
-                        .state
-                        .outbox
-                        .iter_mut()
-                        .find(|r| r.agent_id == agent && r.stable_id == stable_id)
-                    {
-                        row.last_error = Some("lease_expired_unverified".into());
-                        row.updated_at = now;
-                    }
-                    self.ledger_upsert(
-                        &agent,
-                        &stable_id,
-                        "maybe_sent",
-                        Some(outbox_id),
-                        None,
-                        attempts,
-                        Some("lease_expired_unverified".into()),
-                        None,
-                        now,
-                    );
-                    affected += 1;
-                }
-                Ok((affected, Vec::new()))
-            }
-            "outbox.kill_budget_exhausted" => {
-                let (now, max_sends) = (micros(p, 0), int(p, 1));
-                let mut affected = 0;
-                for row in &mut self.state.outbox {
-                    if row.status == "pending" && row.attempts >= max_sends {
-                        row.status = "dead".into();
-                        row.last_error = Some("retry_budget_exhausted".into());
-                        row.updated_at = now;
-                        affected += 1;
-                    }
-                }
-                Ok((affected, Vec::new()))
-            }
-            // ---- ledger（effect_type='outbox_delivery'）----
+            // ---- ledger（effect_type='outbox_delivery'；stable_id=outbox_id 字符串）----
             "ledger.upsert_maybe_sent" => {
                 let (agent, stable_id) = (text(p, 0), text(p, 1));
-                let outbox_id = opt_text(p, 2);
+                let outbox_id = int(p, 2);
                 let attempts = int(p, 3);
                 let reason = text(p, 4);
                 let now = micros(p, 5);
@@ -1169,7 +1041,7 @@ impl FakeTx {
                     &agent,
                     &stable_id,
                     "maybe_sent",
-                    outbox_id,
+                    Some(outbox_id),
                     None,
                     attempts,
                     Some(reason),
@@ -1180,7 +1052,7 @@ impl FakeTx {
             }
             "ledger.upsert_sent" => {
                 let (agent, stable_id) = (text(p, 0), text(p, 1));
-                let outbox_id = opt_text(p, 2);
+                let outbox_id = int(p, 2);
                 let provider = text(p, 3);
                 let now = micros(p, 4);
                 let attempts = self
@@ -1198,7 +1070,7 @@ impl FakeTx {
                     &agent,
                     &stable_id,
                     "sent",
-                    outbox_id,
+                    Some(outbox_id),
                     Some(provider),
                     attempts,
                     None,
@@ -1208,12 +1080,12 @@ impl FakeTx {
                 Ok((1, Vec::new()))
             }
             "ledger.resolve_sent" => {
-                let (agent, provider, now, stable_id, token) =
-                    (text(p, 0), text(p, 1), micros(p, 2), text(p, 3), text(p, 4));
+                let (agent, provider, now, outbox_id, token) =
+                    (text(p, 0), text(p, 1), micros(p, 2), int(p, 3), text(p, 4));
                 let affected = match self.state.ledger.iter_mut().find(|l| {
                     l.agent_id == agent
                         && l.effect_type == "outbox_delivery"
-                        && l.stable_id == stable_id
+                        && l.outbox_id == Some(outbox_id)
                         && l.status == "maybe_sent"
                         && l.lease_token.as_deref() == Some(token.as_str())
                 }) {
@@ -1232,12 +1104,12 @@ impl FakeTx {
                 Ok((affected, Vec::new()))
             }
             "ledger.resolve_failed" => {
-                let (agent, error, now, stable_id, token) =
-                    (text(p, 0), text(p, 1), micros(p, 2), text(p, 3), text(p, 4));
+                let (agent, error, now, outbox_id, token) =
+                    (text(p, 0), text(p, 1), micros(p, 2), int(p, 3), text(p, 4));
                 let affected = match self.state.ledger.iter_mut().find(|l| {
                     l.agent_id == agent
                         && l.effect_type == "outbox_delivery"
-                        && l.stable_id == stable_id
+                        && l.outbox_id == Some(outbox_id)
                         && l.status == "maybe_sent"
                         && l.lease_token.as_deref() == Some(token.as_str())
                 }) {
@@ -1255,8 +1127,8 @@ impl FakeTx {
                 Ok((affected, Vec::new()))
             }
             "ledger.exists_maybe_sent" => {
-                let (agent, stable_id) = (text(p, 0), text(p, 1));
-                let rows = if self.ledger_exists_maybe_sent(&agent, &stable_id) {
+                let (agent, outbox_id) = (text(p, 0), int(p, 1));
+                let rows = if self.ledger_exists_maybe_sent(&agent, outbox_id) {
                     vec![Row(vec![Value::BigInt(1)])]
                 } else {
                     Vec::new()
@@ -1264,7 +1136,8 @@ impl FakeTx {
                 Ok((0, rows))
             }
             "ledger.claim_candidates" => {
-                let (agent, now) = (text(p, 0), micros(p, 1));
+                // B9：只领未持租约（lease_token IS NULL）的 maybe_sent 行，无过期条件。仅 agent 参数。
+                let agent = text(p, 0);
                 let mut rows: Vec<&LedgerRow> = self
                     .state
                     .ledger
@@ -1273,17 +1146,17 @@ impl FakeTx {
                         l.agent_id == agent
                             && l.effect_type == "outbox_delivery"
                             && l.status == "maybe_sent"
-                            && l.lease_expires_at.map(|v| v <= now).unwrap_or(true)
+                            && l.lease_token.is_none()
                     })
                     .collect();
                 rows.sort_by_key(|l| l.created_at);
+                // 列序：ledger_id, outbox_id。
                 let rows = rows
                     .first()
                     .map(|l| {
                         vec![Row(vec![
                             Value::text(&l.ledger_id),
-                            Value::text(&l.stable_id),
-                            opt_text_value(&l.outbox_id),
+                            opt_bigint_value(l.outbox_id),
                         ])]
                     })
                     .unwrap_or_default();
@@ -1298,10 +1171,7 @@ impl FakeTx {
                     micros(p, 4),
                 );
                 let Some(row) = self.state.ledger.iter_mut().find(|l| {
-                    l.ledger_id == ledger_id
-                        && l.status == "maybe_sent"
-                        && (l.lease_token.is_none()
-                            || l.lease_expires_at.map(|v| v <= now).unwrap_or(true))
+                    l.ledger_id == ledger_id && l.status == "maybe_sent" && l.lease_token.is_none()
                 }) else {
                     return Ok((0, Vec::new()));
                 };
@@ -1309,13 +1179,30 @@ impl FakeTx {
                 row.lease_token = Some(token);
                 row.lease_expires_at = Some(expires);
                 row.updated_at = now;
-                Ok((
-                    1,
-                    vec![Row(vec![
-                        Value::text(&row.stable_id),
-                        opt_text_value(&row.outbox_id),
-                    ])],
-                ))
+                // RETURNING outbox_id（bigint）。
+                Ok((1, vec![Row(vec![opt_bigint_value(row.outbox_id)])]))
+            }
+            "ledger.release" => {
+                // 释放核对租约但保留 maybe_sent（对账查询失败时供下一轮重新领取）。
+                let (agent, outbox_id, now, token) =
+                    (text(p, 0), int(p, 1), micros(p, 2), text(p, 3));
+                let affected = match self.state.ledger.iter_mut().find(|l| {
+                    l.agent_id == agent
+                        && l.effect_type == "outbox_delivery"
+                        && l.outbox_id == Some(outbox_id)
+                        && l.status == "maybe_sent"
+                        && l.lease_token.as_deref() == Some(token.as_str())
+                }) {
+                    Some(row) => {
+                        row.lease_owner = None;
+                        row.lease_token = None;
+                        row.lease_expires_at = None;
+                        row.updated_at = now;
+                        1
+                    }
+                    None => 0,
+                };
+                Ok((affected, Vec::new()))
             }
             // ---- 通知会话存在性（inbox_events agent+session）与限流 ----
             "notification.lock_agent" => {
@@ -1372,25 +1259,23 @@ fn correlation_kind(correlation: &[u8]) -> Option<String> {
 }
 
 /// 测试用固定时钟。
+#[derive(Debug, Clone)]
 pub struct FakeClock(pub Arc<Mutex<std::time::SystemTime>>);
+
+impl FakeClock {
+    pub fn new(at: std::time::SystemTime) -> Self {
+        Self(Arc::new(Mutex::new(at)))
+    }
+
+    /// 推进时钟（演练退避到期、租约/核对 TTL 等时间相关路径）。
+    pub fn advance(&self, delta: std::time::Duration) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard += delta;
+    }
+}
 
 impl super::Clock for FakeClock {
     fn now(&self) -> std::time::SystemTime {
         *self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-impl FakeClock {
-    pub fn new(now: std::time::SystemTime) -> Arc<Self> {
-        Arc::new(Self(Arc::new(Mutex::new(now))))
-    }
-
-    pub fn set(&self, now: std::time::SystemTime) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = now;
-    }
-
-    pub fn advance(&self, delta: std::time::Duration) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *guard += delta;
     }
 }

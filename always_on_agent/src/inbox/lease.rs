@@ -2,26 +2,24 @@
 //!
 //! 合并规则：仅合并**连续**的兼容用户消息/@ 事件——同一执行会话、同一有效用户身份
 //! （sender）、同一投递目标；遇到首个不兼容候选即停止合并。approval_reply / fire
-//! 事件永不合并；此类事件位于队首时自成一批。合并组之外按 (priority, seq) 顺序
-//! 补足到批量上限。
-
-use std::time::Duration;
+//! 事件永不合并；此类事件位于队首时自成一批。
+//!
+//! I4：合并组与独立事件**分别成批**——一次 claim 只领取一个合并组（或队首单个独立
+//! 事件），不再把后续独立事件补进合并组同一批，避免整批 `event_id = ANY` 围栏把独立
+//! 事件误绑合并组租约。独立事件在后续 claim 中各自成批领取/结算。
+//!
+//! B9/C1：本期不做租约过期/续租/回收，故无 lease_ttl / renew_interval /
+//! recovery_interval 参数；单活靠「存在 processing 行」判定，围栏靠 lease_token 匹配。
 
 /// Inbox 运行参数（默认值）。
 #[derive(Debug, Clone)]
 pub struct InboxParams {
-    /// 事件级与 Agent 级租约 TTL。
-    pub lease_ttl: Duration,
-    /// worker 执行期间的续租间隔（应远小于 TTL）。
-    pub renew_interval: Duration,
     /// 单次领取的最大事件数。
     pub claim_batch_limit: usize,
     /// 连续兼容事件的最大合并数。
     pub merge_limit: usize,
-    /// 过期租约回收的最大重试次数；超过则转 failed。
+    /// 失败重试的最大领取次数；达到后转 failed（保留毒消息预算）。
     pub max_attempts: u32,
-    /// 过期回收扫描间隔。
-    pub recovery_interval: Duration,
     /// 单事件载荷字节上限（入站校验）。
     pub payload_limit_bytes: usize,
 }
@@ -29,21 +27,19 @@ pub struct InboxParams {
 impl Default for InboxParams {
     fn default() -> Self {
         Self {
-            lease_ttl: Duration::from_secs(60),
-            renew_interval: Duration::from_secs(20),
             claim_batch_limit: 32,
             merge_limit: 128,
             max_attempts: 5,
-            recovery_interval: Duration::from_secs(10),
             payload_limit_bytes: 256 * 1024,
         }
     }
 }
 
-/// 参与批选择的候选事件（已按 (priority, seq) 升序）。
+/// 参与批选择的候选事件（已按 (priority, event_id) 升序）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchCandidate {
-    pub seq: i64,
+    /// 平台事件实例 ID（identity 主键）。
+    pub event_id: i64,
     /// 用户消息/@ 事件为 true；approval_reply / fire 为 false。
     pub mergeable: bool,
     pub session_id: Option<String>,
@@ -61,13 +57,16 @@ fn compatible(head: &BatchCandidate, next: &BatchCandidate) -> bool {
         && head.target_key == next.target_key
 }
 
-/// 从有序候选中选出待领取的 seq 列表（保持输入顺序）。
+/// 从有序候选中选出待领取的 event_id 列表（保持输入顺序）。
+///
+/// 只返回队首合并组（连续兼容的用户消息/@）；队首为独立事件（approval/fire）时
+/// 只返回该单个事件。不再把合并组之外的独立事件补进同一批（I4）。
 pub fn select_batch(candidates: &[BatchCandidate], params: &InboxParams) -> Vec<i64> {
     let limit = params.claim_batch_limit.max(1);
     let Some(head) = candidates.first() else {
         return Vec::new();
     };
-    let mut selected = vec![head.seq];
+    let mut selected = vec![head.event_id];
     if !head.mergeable {
         // approval_reply / fire：自成一批，不与任何事件合并。
         return selected;
@@ -78,12 +77,7 @@ pub fn select_batch(candidates: &[BatchCandidate], params: &InboxParams) -> Vec<
         if !compatible(head, &candidates[index]) {
             break;
         }
-        selected.push(candidates[index].seq);
-        index += 1;
-    }
-    // 合并组之外按顺序补足（每个事件独立处理，非合并）。
-    while index < candidates.len() && selected.len() < limit {
-        selected.push(candidates[index].seq);
+        selected.push(candidates[index].event_id);
         index += 1;
     }
     selected
@@ -119,9 +113,9 @@ pub fn next_lease_id(worker_id: &str, now_micros: i64, counter: u64) -> String {
 mod tests {
     use super::*;
 
-    fn candidate(seq: i64, session: &str, sender: &str) -> BatchCandidate {
+    fn candidate(event_id: i64, session: &str, sender: &str) -> BatchCandidate {
         BatchCandidate {
-            seq,
+            event_id,
             mergeable: true,
             session_id: Some(session.into()),
             sender_id: sender.into(),
@@ -129,9 +123,9 @@ mod tests {
         }
     }
 
-    fn fire(seq: i64) -> BatchCandidate {
+    fn fire(event_id: i64) -> BatchCandidate {
         BatchCandidate {
-            seq,
+            event_id,
             mergeable: false,
             session_id: None,
             sender_id: String::new(),
@@ -160,10 +154,10 @@ mod tests {
             candidate(3, "other", "u"),
             candidate(4, "s", "u"),
         ];
-        // 3 的会话不同，终止合并；4 仍按顺序补足但不属于合并组。
+        // I4：3 的会话不同终止合并；只返回合并组 [1,2]，独立事件 3/4 不再补进同批。
         assert_eq!(
             select_batch(&candidates, &InboxParams::default()),
-            vec![1, 2, 3, 4]
+            vec![1, 2]
         );
         let params = InboxParams {
             claim_batch_limit: 2,
@@ -192,7 +186,7 @@ mod tests {
         let candidates = vec![fire(1), fire(2), candidate(3, "s", "u")];
         assert_eq!(select_batch(&candidates, &InboxParams::default()), vec![1]);
         let approval = BatchCandidate {
-            seq: 1,
+            event_id: 1,
             mergeable: false,
             session_id: Some("s".into()),
             sender_id: "u".into(),

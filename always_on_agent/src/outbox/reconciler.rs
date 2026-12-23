@@ -68,7 +68,7 @@ pub enum ReconcileOutcome {
 }
 
 const SELECT_UPDATED_AT: &str = "SELECT updated_at FROM outbox.outbox_messages \
-WHERE agent_id=$1 AND stable_id=$2";
+WHERE agent_id=$1 AND outbox_id=$2";
 
 /// 单次维护最多处理的对账条数，避免远端持续失败时长占调度线程。
 const MAX_RECONCILE_PER_TICK: usize = 64;
@@ -146,7 +146,7 @@ where
             }
             Err(error) => {
                 // 查询失败不等于未发送：只有超过 TTL 才放弃，否则保留 maybe_sent。
-                let since = self.unknown_since(&agent, &message_id).await?;
+                let since = self.unknown_since(&agent, seq).await?;
                 let expired = since
                     .and_then(|at| self.outbox.clock_now().duration_since(at).ok())
                     .map(|age| age >= self.unknown_ttl)
@@ -162,6 +162,9 @@ where
                         .await?;
                     return Ok(ReconcileOutcome::Abandoned { seq });
                 }
+                // 查询失败：释放本次核对租约，保留 maybe_sent 供下一轮重新领取
+                // （否则 lease_token 占用会使后续 claim_unknown 永远领不到该行）。
+                self.outbox.release_unknown(&delivery).await?;
                 Ok(ReconcileOutcome::Deferred {
                     seq,
                     reason: error.to_string(),
@@ -170,9 +173,11 @@ where
         }
     }
 
-    /// 先恢复过期租约，再连续对账直到无事可做、查询失败或达到单轮上限。
+    /// 连续对账直到无事可做、查询失败或达到单轮上限。
     ///
     /// 返回本轮处理过的动作（不含 Idle）；`Deferred` 表示远端仍不可用，宿主应稍后重试。
+    /// B9/C1：本期不做租约过期回收（recover_expired 已删除）；结果未知仅由投递方
+    /// 显式 mark_unknown 改道 ledger.maybe_sent 后进入对账队列。
     pub async fn maintain_once<R>(
         &self,
         ledger: &R,
@@ -182,8 +187,6 @@ where
         R: RemoteLedger,
         R::Error: Send,
     {
-        // 过期租约先改道 ledger.maybe_sent，否则它们永远不会进入对账队列。
-        self.outbox.recover_expired().await?;
         let mut outcomes = Vec::new();
         for _ in 0..MAX_RECONCILE_PER_TICK {
             let outcome = self.reconcile_once(ledger, agent_id).await?;
@@ -198,11 +201,11 @@ where
         Ok(outcomes)
     }
 
-    /// outbox 行最后一次状态更新时间（未知等待时长从 mark_unknown 起算）。
+    /// outbox 行最后一次状态更新时间（未知等待时长从 mark_unknown 起算）。按 outbox_id 定位。
     async fn unknown_since(
         &self,
         agent_id: &str,
-        message_id: &str,
+        outbox_id: u64,
     ) -> Result<Option<SystemTime>, OutboxError<Db::Error>> {
         let mut tx = self
             .outbox
@@ -214,7 +217,7 @@ where
             .query(Statement::new(
                 "outbox.select_updated_at",
                 SELECT_UPDATED_AT,
-                vec![Value::text(agent_id), Value::text(message_id)],
+                vec![Value::text(agent_id), Value::BigInt(outbox_id as i64)],
             ))
             .await
             .map_err(OutboxError::Storage)?;

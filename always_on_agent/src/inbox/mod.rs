@@ -9,7 +9,7 @@ pub mod recovery;
 pub mod store;
 
 pub use lease::InboxParams;
-pub use recovery::{EventSummary, RecoveryReport};
+pub use recovery::EventSummary;
 pub use store::{InboxError, PgInbox, ScopedInboxWriter};
 
 use crate::lakebase::Transaction;

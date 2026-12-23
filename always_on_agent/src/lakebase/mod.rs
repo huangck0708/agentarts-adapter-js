@@ -3,9 +3,11 @@
 pub mod sql;
 pub mod time;
 
+pub mod column_types;
 pub mod config;
 pub mod credential;
 pub mod data_api;
+pub mod migrate;
 pub mod sign;
 
 #[cfg(test)]

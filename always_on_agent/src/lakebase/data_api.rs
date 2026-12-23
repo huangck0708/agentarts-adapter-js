@@ -1,32 +1,46 @@
 //! LakeBase Data API 通道（华为云 Serverless LakeBase `POST .../execute`）。
 //!
-//! 定位（设计 §2.4/§2.5.2/§7，决策 D11）：Data API 承载 **DDL / 巡检 / 对账 /
-//! 迁移降级**，**不承载事务数据面**——数据面读写仍走 PG 直连（真事务 + 参数化）。
-//! 原因：Data API 响应只返回列名与值数组、**不返回列类型**，无法把单元格忠实还原为
-//! [`Value`] 的 `TimestampMicros` / `Json` / `BigIntArray` 等类型（待决 Q9/Q10）。
+//! 定位（设计 §2.5.1/§7，决策 L1）：Data API 是**无状态同步单 SQL** 接口——无会话
+//! 保持、无显式事务接口、无多语句原子块。据此存储层重写为**单语句幂等 SQL**：每个
+//! store 操作一条原子 SQL，每次一个 execute 调用；跨语句一致性靠**条件 UPDATE 围栏**
+//! （影响行数判定）而非事务原子性。[`DataApiClient`] 实现 [`super::LakeBase`] /
+//! [`super::SqlTransaction`]：`begin` 返回一个轻量句柄，`commit`/`rollback` 为**空操作**
+//! （每条语句即时自动提交，rollback 不可撤销已提交的写）；`execute` 取影响行数、
+//! `query` 按声明列类型还原行。**无多语句事务原子性**——调用方不得把跨语句「先读后写」
+//! 当作原子块；幂等/单活/围栏均已在单条 SQL 内用条件守卫表达。
 //!
-//! 因此本模块**只暴露 [`DataApiClient`]**（单语句执行 + 参数渲染），刻意不实现
-//! [`super::LakeBase`]/[`super::Transaction`]：Data API 每条语句即时自动提交，`rollback` 不可撤销，
-//! 且单元格无法类型化还原。若把它接成事务存储，调用方会误以为拿到原子性与强类型行，
-//! 在数据面产生静默错误——直接删除该实现比保留「文档警告型」适配器更难被误用。
-//! 运维/DDL/迁移降级场景请直接调用 [`DataApiClient::execute_sql`] /
-//! [`DataApiClient::execute_statement`]，并按 §7 口径拆成幂等单语句。
+//! 类型还原（解决 Q9/Q10）：Data API 响应只返回列名与 JSON 值数组、**不返回列类型**。
+//! 本通道经 [`super::column_types`] 的**按语句名声明的结果列类型清单**把 JSON 单元格
+//! 还原为 typed [`Value`]（`TimestampMicros` / `Json` / `BigInt` 等）；未登记语句名的
+//! `query` 报 Protocol 错。FakeDb 仍直接产 typed `Value`，列序/语义须与登记一致。
 //!
-//! 请求签名见 [`super::sign`]（V11-HMAC-SHA256，与 agentarts-sdk 数据面签名器逐字节
-//! 对拍；不签名 body/query，payload 恒为 UNSIGNED-PAYLOAD）；凭据见
-//! [`super::credential`]（逐请求解析、不缓存）。
+//! 鉴权（L3）：请求以 [`super::sign`]（V11-HMAC-SHA256，与 agentarts-sdk 数据面签名器
+//! 逐字节对拍；不签名 body/query，payload 恒为 UNSIGNED-PAYLOAD）签名；凭据见
+//! [`super::credential`]（AK/SK＋可选 STS，逐请求解析、不缓存）。契约另要求
+//! `X-Auth-Token`（IAM 用户 Token，§1.12 必填 M）：本通道在显式提供
+//! `ALWAYS_ON_AGENT_LAKEBASE_AUTH_TOKEN` 时附带该头；**IAM 用户 Token 的获取流程
+//! （用户名/密码 → IAM token）本期未实现**，凭据模块无该来源——记待决（owner 王军/
+//! 架构师，设计 §11：若网关以 V11 签名替代 IAM Token 须联调记录差异，否则 401），
+//! 不阻断 V11 签名通道。响应字段 columns/rows/row_count/is_select 全可选（O），解析
+//! 容忍缺失（rows=[]、is_select 按行推断、row_count 默认 0），不按必需解析。
 
+use super::column_types;
 use super::config::{ConfigError, DataApiConfig, split_url};
 use super::credential::{CredentialError, CredentialProvider};
 use super::sign::{SignRequest, format_sdk_date, sign};
-use super::{Statement, Value};
+use super::{LakeBase, Row, SqlTransaction, Statement, Transaction, Value};
 use crate::inbox::json::{Json, write_json_string};
+use std::env;
 use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 /// Data API 单条 SQL 长度上限（字符数，契约 1~10000）。
 pub const MAX_SQL_CHARS: usize = 10000;
+
+/// 显式 IAM 用户 Token 来源（契约 `X-Auth-Token` 必填 M）。本期凭据模块无 IAM 用户
+/// Token 获取流程，仅在显式设置本变量时附带该头；缺省不阻断 V11 签名通道（待决 §11）。
+pub const AUTH_TOKEN_ENV: &str = "ALWAYS_ON_AGENT_LAKEBASE_AUTH_TOKEN";
 
 /// Data API 通道错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +172,7 @@ impl HttpTransport for UreqTransport {
 }
 
 /// Data API 客户端：签名并执行 SQL。凭据逐请求解析、不缓存。
+#[derive(Clone)]
 pub struct DataApiClient {
     config: DataApiConfig,
     credentials: Arc<dyn CredentialProvider>,
@@ -213,6 +228,14 @@ impl DataApiClient {
         if let Some(token) = &credential.security_token {
             extra_headers.push(("X-Security-Token".to_owned(), token.clone()));
         }
+        // X-Auth-Token（IAM 用户 Token，契约必填 M）：仅在显式提供时附带；
+        // IAM 用户 Token 获取流程本期未实现（待决 §11），不阻断 V11 签名通道。
+        if let Some(token) = env::var(AUTH_TOKEN_ENV)
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+        {
+            extra_headers.push(("X-Auth-Token".to_owned(), token));
+        }
         let signed = sign(&SignRequest {
             method: "POST",
             host: &host,
@@ -244,6 +267,57 @@ impl DataApiClient {
     ) -> Result<ExecuteResponse, DataApiError> {
         let sql = render_sql(statement)?;
         self.execute_sql(&sql)
+    }
+}
+
+/// Data API 事务句柄：单语句自动提交，`commit`/`rollback` 为空操作。
+///
+/// 无多语句事务原子性——每条 `execute`/`query` 即时自动提交，`rollback` 不能撤销
+/// 已提交的写。跨语句一致性由 store 层的条件 UPDATE 围栏（影响行数判定）保证。
+pub struct DataApiTx {
+    client: DataApiClient,
+}
+
+impl Transaction for DataApiTx {
+    type Error = DataApiError;
+
+    async fn commit(self) -> Result<(), DataApiError> {
+        // 单语句已自动提交，无待提交事务。
+        Ok(())
+    }
+
+    async fn rollback(self) -> Result<(), DataApiError> {
+        // 无多语句事务可回滚；已自动提交的写不可撤销（空操作）。
+        Ok(())
+    }
+}
+
+impl LakeBase for DataApiClient {
+    type Error = DataApiError;
+    type Tx = DataApiTx;
+
+    async fn begin(&self) -> Result<DataApiTx, DataApiError> {
+        Ok(DataApiTx {
+            client: self.clone(),
+        })
+    }
+}
+
+impl SqlTransaction for DataApiTx {
+    async fn execute(&mut self, statement: Statement) -> Result<u64, DataApiError> {
+        let response = self.client.execute_statement(&statement)?;
+        Ok(response.row_count.max(0) as u64)
+    }
+
+    async fn query(&mut self, statement: Statement) -> Result<Vec<Row>, DataApiError> {
+        let response = self.client.execute_statement(&statement)?;
+        let types = column_types::result_column_types(statement.name).ok_or_else(|| {
+            DataApiError::Protocol(format!(
+                "no result column types declared for statement '{}'",
+                statement.name
+            ))
+        })?;
+        column_types::restore_rows(&response.rows, types).map_err(DataApiError::Protocol)
     }
 }
 
@@ -350,38 +424,41 @@ fn quote_literal(text: &str) -> String {
 fn parse_response(body: &str) -> Result<ExecuteResponse, DataApiError> {
     let value =
         Json::parse(body.as_bytes()).map_err(|error| DataApiError::Protocol(error.to_string()))?;
-    let columns = value
-        .get("columns")
-        .and_then(|json| match json {
-            Json::Array(items) => Some(items),
-            _ => None,
-        })
-        .ok_or_else(|| DataApiError::Protocol("missing columns array".to_owned()))?
-        .iter()
-        .map(|item| {
-            item.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| DataApiError::Protocol("column name is not a string".to_owned()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let rows = value
-        .get("rows")
-        .and_then(|json| match json {
-            Json::Array(items) => Some(items),
-            _ => None,
-        })
-        .ok_or_else(|| DataApiError::Protocol("missing rows array".to_owned()))?
-        .iter()
-        .map(|row| match row {
-            Json::Array(cells) => Ok(cells.clone()),
-            _ => Err(DataApiError::Protocol("row is not an array".to_owned())),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let row_count = number_field(&value, "row_count")
-        .ok_or_else(|| DataApiError::Protocol("missing row_count".to_owned()))?;
+    // L3：columns/rows/row_count/is_select 全可选（O）。缺失按默认/推断处理，
+    // 不得按必需解析否则 DDL/DML（无 columns/rows）会误报 Protocol。
+    let columns = match value.get("columns") {
+        Some(Json::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| DataApiError::Protocol("column name is not a string".to_owned()))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(Json::Null) | None => Vec::new(),
+        Some(_) => return Err(DataApiError::Protocol("columns is not an array".to_owned())),
+    };
+    let rows = match value.get("rows") {
+        Some(Json::Array(items)) => items
+            .iter()
+            .map(|row| match row {
+                Json::Array(cells) => Ok(cells.clone()),
+                _ => Err(DataApiError::Protocol("row is not an array".to_owned())),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(Json::Null) | None => Vec::new(),
+        Some(_) => return Err(DataApiError::Protocol("rows is not an array".to_owned())),
+    };
+    let row_count = number_field(&value, "row_count").unwrap_or(0);
+    // is_select 缺失时按是否有结果行推断（有行视为查询）。
     let is_select = match value.get("is_select") {
         Some(Json::Bool(flag)) => *flag,
-        _ => return Err(DataApiError::Protocol("missing is_select".to_owned())),
+        Some(Json::Null) | None => !rows.is_empty(),
+        Some(_) => {
+            return Err(DataApiError::Protocol(
+                "is_select is not a boolean".to_owned(),
+            ));
+        }
     };
     let execute_time_ms = number_field(&value, "execute_time").unwrap_or(0);
     Ok(ExecuteResponse {
@@ -556,11 +633,28 @@ mod tests {
 
     #[test]
     fn malformed_response_is_protocol_error() {
-        let api = client(FakeTransport::ok(r#"{"columns":[]}"#));
+        // 非法 JSON / 字段类型错误仍报 Protocol；字段缺失（L3 可选）不再报错。
+        let api = client(FakeTransport::ok(r#"{"columns":"not-an-array"}"#));
         assert!(matches!(
             api.execute_sql("SELECT 1"),
             Err(DataApiError::Protocol(_))
         ));
+        let api = client(FakeTransport::ok("not json"));
+        assert!(matches!(
+            api.execute_sql("SELECT 1"),
+            Err(DataApiError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn optional_fields_tolerated_for_ddl() {
+        // L3：DDL/DML 响应可缺 columns/rows/row_count/is_select，解析不报 Protocol。
+        let api = client(FakeTransport::ok("{}"));
+        let response = api.execute_sql("CREATE TABLE t (a int)").unwrap();
+        assert!(response.columns.is_empty());
+        assert!(response.rows.is_empty());
+        assert_eq!(response.row_count, 0);
+        assert!(!response.is_select);
     }
 
     #[test]
@@ -628,8 +722,8 @@ mod tests {
         assert_eq!(response.row_count, 1);
         assert!(response.is_select);
         assert_eq!(response.rows.len(), 1);
-        // Data API 不做类型化还原，调用方拿到的仍是原始 JSON 值（这正是禁止把它
-        // 接成事务存储的原因，见模块文档）。
+        // execute_statement 返回原始 JSON 值（运维/DDL 入口）；类型化还原发生在
+        // LakeBase::query 路径，经 column_types 声明列清单还原为 typed Value。
         assert!(matches!(response.rows[0][2], Json::Number(_)));
     }
 
@@ -643,5 +737,62 @@ mod tests {
             .unwrap();
         assert_eq!(response.row_count, 3);
         assert!(!response.is_select);
+    }
+
+    crate::async_test!(lakebase_query_restores_declared_column_types, {
+        // select_active_lease 声明结果列 [Int]；JSON Number 还原为 Value::Int。
+        let transport =
+            FakeTransport::ok(r#"{"columns":["n"],"rows":[[7]],"row_count":1,"is_select":true}"#);
+        let api = client(transport);
+        let mut tx = api.begin().await.unwrap();
+        let rows = tx
+            .query(Statement::new(
+                "inbox.select_active_lease",
+                "SELECT 1",
+                vec![],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get(0), Some(&Value::Int(7)));
+        tx.commit().await.unwrap();
+    });
+
+    crate::async_test!(lakebase_query_unregistered_statement_is_protocol_error, {
+        let api = client(FakeTransport::ok(r#"{"rows":[[1]]}"#));
+        let mut tx = api.begin().await.unwrap();
+        let result = tx
+            .query(Statement::new("no.such_statement", "SELECT 1", vec![]))
+            .await;
+        assert!(matches!(result, Err(DataApiError::Protocol(_))));
+        tx.rollback().await.unwrap();
+    });
+
+    crate::async_test!(lakebase_execute_returns_affected_rows, {
+        let api = client(FakeTransport::ok(r#"{"row_count":4,"is_select":false}"#));
+        let mut tx = api.begin().await.unwrap();
+        let affected = tx
+            .execute(Statement::new("t", "UPDATE t SET x=1", vec![]))
+            .await
+            .unwrap();
+        assert_eq!(affected, 4);
+        tx.commit().await.unwrap();
+    });
+
+    #[test]
+    fn auth_token_header_attached_when_provided() {
+        // X-Auth-Token 仅在显式设置环境变量时附带（IAM 用户 Token 待决 §11）。
+        unsafe { std::env::set_var(AUTH_TOKEN_ENV, "IAM-TOKEN-xyz") };
+        let transport =
+            FakeTransport::ok(r#"{"columns":[],"rows":[],"row_count":0,"is_select":false}"#);
+        let api = client(transport.clone());
+        api.execute_sql("SELECT 1").unwrap();
+        let (_, headers, _) = transport.captured.lock().unwrap().clone().unwrap();
+        assert!(
+            headers
+                .iter()
+                .any(|(key, value)| key == "X-Auth-Token" && value == "IAM-TOKEN-xyz")
+        );
+        unsafe { std::env::remove_var(AUTH_TOKEN_ENV) };
     }
 }

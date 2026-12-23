@@ -147,15 +147,21 @@ pub fn event_type_name(kind: &EventKind) -> &'static str {
     }
 }
 
-/// source_type 与事件类型的一致性。
-pub fn expected_source_type(kind: &EventKind) -> &'static str {
+/// source_type 与事件类型的一致性（集合成员判定）。用户消息/@ 允许 im 与 web
+/// 两种来源（I2）；审批回调 callback、定时 timer、跟进 followup、触发器 trigger。
+pub fn allowed_source_types(kind: &EventKind) -> &'static [&'static str] {
     match kind {
-        EventKind::UserMessage { .. } | EventKind::Mention { .. } => "im",
-        EventKind::ApprovalReply { .. } => "callback",
-        EventKind::ScheduleFire => "timer",
-        EventKind::FollowUpFire => "followup",
-        EventKind::Trigger => "trigger",
+        EventKind::UserMessage { .. } | EventKind::Mention { .. } => &["im", "web"],
+        EventKind::ApprovalReply { .. } => &["callback"],
+        EventKind::ScheduleFire => &["timer"],
+        EventKind::FollowUpFire => &["followup"],
+        EventKind::Trigger => &["trigger"],
     }
+}
+
+/// 校验来源类型是否属于该事件类型允许的集合。
+pub fn source_type_allowed(kind: &EventKind, source_type: &str) -> bool {
+    allowed_source_types(kind).contains(&source_type)
 }
 
 fn hex(bytes: &[u8]) -> String {

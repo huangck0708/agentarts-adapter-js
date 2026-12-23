@@ -15,7 +15,6 @@
 
 use super::store::{EnqueueOutcome, OutboundMessage, OutboxError, OutboxSpecWriter, PgOutbox};
 use super::{Message, NotificationWriter, Target};
-use crate::inbox::json::Json;
 use crate::lakebase::{
     Clock, LakeBase, SqlTransaction, Statement, SystemClock, Transaction, Value,
 };
@@ -39,8 +38,9 @@ pub trait CheckedNotificationWriter {
     ) -> impl Future<Output = Result<SendOutcome, Self::Error>> + Send;
 }
 
-// 兼容假设：会话归属由 (agent, session) 在 inbox_events 的存在性表示。session_catalog
-// 已移除、session_log 无状态查询缝，故暂缺关闭检测。
+// 兼容假设（O5，待决）：会话归属由 (agent, session) 在 inbox_events 的存在性表示。
+// session_catalog 已移除、session_log 无会话生命周期状态查询缝，故**无法检测已关闭会话**，
+// 本期只校验归属、不新增关闭检测。待补会话状态缝后关闭此待决（owner：王军/架构师）。
 const SESSION_EXISTS: &str =
     "SELECT 1 FROM inbox.inbox_events WHERE agent_id=$1 AND session_id=$2 LIMIT 1";
 
@@ -95,24 +95,10 @@ where
             return Err(OutboxError::InvalidMessage("empty session_id/message_id"));
         }
 
-        let payload = Json::parse(&message.payload)
-            .map_err(|_| OutboxError::InvalidMessage("payload must be JSON"))?;
-        if payload.as_object().is_none() {
-            return Err(OutboxError::InvalidMessage("payload must be object"));
-        }
-        let metadata = match payload.get("delivery_metadata") {
-            Some(value) if value.as_object().is_some() => value.clone(),
-            Some(_) => {
-                return Err(OutboxError::InvalidMessage(
-                    "delivery_metadata must be object",
-                ));
-            }
-            None => {
-                let mut map = std::collections::BTreeMap::new();
-                map.insert("provider".to_owned(), Json::String("colink".into()));
-                Json::Object(map)
-            }
-        };
+        // O3：投递元数据派生与 store 统一为单一函数（payload 校验 + delivery_metadata
+        // 提取 + 缺省派生）。通知仅允许 ImMessage，缺省时派生 provider + thread_id。
+        let metadata = super::store::metadata_from_payload(&message.payload, &message.target)
+            .map_err(OutboxError::InvalidMessage)?;
 
         let now = self.clock.now();
         let params = self.outbox.params();
