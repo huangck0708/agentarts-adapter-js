@@ -3,3 +3,18 @@ name = "always-on-agent"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[features]
+default = []
+# 真实 HTTPS 传输（lakebase/data_api.rs 的 UreqTransport）。默认关闭：
+# 本开发机为 windows-gnu 工具链且无 C 编译器/dlltool，rustls 的 ring 后端与
+# native-tls 的 schannel 均无法构建。生产（Linux，具备 gcc）以
+# `--features http` 启用；逻辑层与全部契约测试不依赖此 feature。
+http = ["dep:ureq"]
+
+[dependencies]
+# Data API 通道（lakebase/data_api.rs）：HTTPS 传输 + V11-HMAC-SHA256 签名。
+# JSON 复用 crate 内 inbox::json::Json，不引第三方 JSON 库。
+ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
+sha2 = "0.10"
+hmac = "0.12"

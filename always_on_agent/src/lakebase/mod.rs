@@ -1,5 +1,19 @@
 //! LakeBase 连接与短事务。迁移脚本集中在本模块的 migrations/，业务读写由各模块维护。
 
+pub mod sql;
+pub mod time;
+
+pub mod config;
+pub mod credential;
+pub mod data_api;
+pub mod sign;
+
+#[cfg(test)]
+pub mod fake;
+
+pub use sql::{Row, SqlTransaction, Statement, Value};
+pub use time::{Clock, SystemClock};
+
 pub trait Transaction: Send + Sized {
     type Error;
 

@@ -1,5 +1,19 @@
 //! 区分 Worker 事务入队、主动通知和出站消费三类操作。
 
+pub mod notification;
+pub mod notification_api;
+pub mod recovery;
+pub mod scheduler;
+pub mod store;
+
+pub use notification::{CheckedNotificationWriter, PgNotification, SendOutcome};
+pub use recovery::OutboxRecoveryReport;
+pub use scheduler::OutboxParams;
+pub use store::{
+    EnqueueOutcome, OutboundMessage, OutboxConsumerExt, OutboxError, OutboxSpecWriter, PgOutbox,
+    UnknownResolution,
+};
+
 use crate::lakebase::Transaction;
 use std::time::SystemTime;
 
@@ -71,3 +85,6 @@ pub trait OutboxConsumer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod integration_tests;

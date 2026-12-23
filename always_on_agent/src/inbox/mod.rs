@@ -1,5 +1,17 @@
 //! 入站事件、来源防重、按 Agent 领取和租约校验。
 
+pub mod approval;
+pub mod content;
+pub mod enqueue_api;
+pub mod json;
+pub mod lease;
+pub mod recovery;
+pub mod store;
+
+pub use lease::InboxParams;
+pub use recovery::{EventSummary, RecoveryReport};
+pub use store::{InboxError, PgInbox, ScopedInboxWriter};
+
 use crate::lakebase::Transaction;
 use std::time::SystemTime;
 
@@ -81,3 +93,6 @@ pub trait InboxConsumer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod integration_tests;

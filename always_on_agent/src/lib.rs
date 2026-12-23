@@ -1,4 +1,4 @@
-//! 常驻智能体的业务模块与服务接口。
+//! 常驻 Agent 的业务模块与服务接口。
 
 pub mod api_handler;
 pub mod correlation;

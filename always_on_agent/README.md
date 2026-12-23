@@ -1,4 +1,4 @@
-# 常驻智能体 · Always-on Agent
+# 常驻 Agent · Always-on Agent
 
 Colink 异步长任务与定时触发的[详细设计、跨模块契约、报文样例及验收计划](docs/README.md)适用于后续实现。外部协议与真实环境验证状态见[联调清单](docs/decisions/external-dependencies.md)。
 
@@ -70,7 +70,7 @@ always_on_agent/
 | 入站与领取 | 所有事件（含 Timer 到期）经 Handler 使用 `InboxWriter` 落库并通过 `Wake` 提示 Worker。Worker 使用 `InboxConsumer` 领取，丢失唤醒时补拉 |
 | 执行 | Worker 根据 Inbox 事件选择会话、合并任务，通过 `InvokeAgent` 调用 Adapter 的 `/invocations` |
 | 结算 | 模型运行期间不持有数据库事务。Worker 结算时先验证租约，使用同一事务实例完成异步结果入队和 Inbox 回写。实时帧直达或静默结束时避免重复入队 |
-| 投递与回复 | 写入方选择目标，Dispatcher 按 IM 目标保序，跨目标并行，按[紧急消息规则](docs/contracts/inbox-outbox.md)处理例外。投递后登记锚点，回调经 Handler 反查，审批答复作为 `ApprovalReply` 重新入队 |
+| 投递与回复 | 写入方选择目标，Dispatcher 按每 Agent 串行保序投递，不同 Agent 并行，按[队列约束](docs/contracts/inbox-outbox.md)处理重试与死信。投递后登记锚点，回调经 Handler 反查，审批答复作为 `ApprovalReply` 重新入队 |
 | 日志与记忆 | `session_log` 维护可恢复的原始记录，`memory` 从记录中提取跨会话信息 |
 
 ## DSH 插件与服务接口
@@ -94,7 +94,7 @@ always_on_agent/
 | 运行位置 | 部署组合 | 运行职责 |
 | --- | --- | --- |
 | 入站与执行常驻沙箱 | `agent-runtime` 装配 `api_handler` 和 `worker` | 同一进程内接收入站请求、落库、唤醒、拉取和调用 DSH。Worker 按 Agent 单活，按会话合并，审批挂起时释放执行位 |
-| 出站投递常驻沙箱 | `dispatcher` 装配出站投递模块 | 独立拉取 Outbox，按目标投递、退避重试、登记回链和处理死信 |
+| 出站投递常驻沙箱 | `dispatcher` 装配出站投递模块 | 独立拉取 Outbox，按每 Agent 串行投递、退避重试、登记回链和处理死信 |
 | 每个 Agent 的 DSH 运行环境 | Adapter + DSH 子进程 + 原生插件 | 由 Adapter 侧装配常驻配置和工具，按任务边界刷新权限 |
 
 ## 编译与打包

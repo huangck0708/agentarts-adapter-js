@@ -1,0 +1,524 @@
+//! Outbox × LakeBase 契约集成测试（内存 FakeDb）。覆盖：幂等入队、one_dispatching
+//! 互斥下的每 Agent 串行 seq 排序、Agent 级队头阻塞、退避与预算、结果未知改道 ledger
+//! 核对、过期恢复、围栏、通知三项校验与限流、HTTP 装配。
+//!
+//! 此处断言的列映射：stable_id, attempts, dispatching, provider_message_id,
+//! last_error；kind/receipt_ref 存于 correlation。outbox 无「unknown」状态——结果未知
+//! 经 ledger.maybe_sent/sent/failed 断言。seq 由数据库序列分配。每 Agent 串行投递：
+//! 无紧急插队、依赖或按目标轮询。
+use super::notification::{CheckedNotificationWriter, PgNotification, SendOutcome};
+use super::notification_api::handle_send;
+use super::store::{
+    EnqueueOutcome, OutboundMessage, OutboxConsumerExt, OutboxError, OutboxSpecWriter, PgOutbox,
+    UnknownResolution,
+};
+use super::{Delivery, Message, OutboxConsumer, OutboxParams, OutboxWriter, Target};
+use crate::async_test;
+use crate::lakebase::fake::{FakeClock, FakeDb, LedgerRow, OutboxRow};
+use crate::lakebase::time::Clock;
+use crate::lakebase::{LakeBase, Transaction};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn at(seconds: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+fn im_message(message_id: &str, thread_id: &str, conversation: &str) -> Message {
+    Message {
+        agent_id: "agent-1".into(),
+        session_id: "session-1".into(),
+        message_id: message_id.into(),
+        target: Target::ImMessage {
+            thread_id: thread_id.into(),
+        },
+        payload: format!(
+            "{{\"text\":\"{message_id}\",\"delivery_metadata\":{{\"provider\":\"colink\",\"channel_id\":\"c-1\",\"bot_id\":\"b-1\",\"conversation_id\":\"{conversation}\"}}}}"
+        )
+        .into_bytes(),
+    }
+}
+
+fn spec(message: Message) -> OutboundMessage {
+    OutboundMessage {
+        delivery_metadata:
+            br#"{"provider":"colink","channel_id":"c-1","bot_id":"b-1","conversation_id":"g-1"}"#
+                .to_vec(),
+        message,
+        kind: "final".into(),
+    }
+}
+
+/// 从 correlation(jsonb) 读取字符串成员（kind/receipt_ref 无专列）。
+fn corr_field(row: &OutboxRow, key: &str) -> Option<String> {
+    crate::inbox::json::Json::parse(&row.correlation)
+        .ok()
+        .and_then(|j| j.str_field(key).map(str::to_owned))
+}
+
+struct Harness {
+    db: FakeDb,
+    clock: Arc<FakeClock>,
+    outbox: PgOutbox<FakeDb>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::with_params(OutboxParams::default())
+    }
+
+    fn with_params(params: OutboxParams) -> Self {
+        let db = FakeDb::new();
+        let clock = FakeClock::new(at(1_000));
+        let outbox = PgOutbox::new(db.clone(), "tenant-a", "w-1")
+            .with_params(params)
+            .with_clock(clock.clone());
+        Self { db, clock, outbox }
+    }
+
+    async fn enqueue(&self, message: Message) {
+        let mut tx = self.db.begin().await.unwrap();
+        self.outbox.enqueue(&mut tx, message).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn enqueue_spec(&self, spec: OutboundMessage) -> EnqueueOutcome {
+        let mut tx = self.db.begin().await.unwrap();
+        let outcome = self.outbox.enqueue_spec(&mut tx, spec).await.unwrap();
+        tx.commit().await.unwrap();
+        outcome
+    }
+
+    async fn claim(&self) -> Option<Delivery> {
+        self.outbox.claim_next("agent-1").await.unwrap()
+    }
+
+    fn row(&self, stable_id: &str) -> OutboxRow {
+        self.db
+            .snapshot()
+            .outbox
+            .into_iter()
+            .find(|row| row.stable_id == stable_id)
+            .expect("row")
+    }
+
+    fn ledger_row(&self, stable_id: &str) -> Option<LedgerRow> {
+        self.db
+            .snapshot()
+            .ledger
+            .into_iter()
+            .find(|l| l.stable_id == stable_id && l.effect_type == "outbox_delivery")
+    }
+}
+
+async_test!(enqueue_is_idempotent_per_message_id, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    // 冻结 enqueue 对重复静默成功；spec 缝显式返回 Duplicate。
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let outcome = h.enqueue_spec(spec(im_message("m-1", "t-A", "g-1"))).await;
+    assert_eq!(outcome, EnqueueOutcome::Duplicate);
+    assert_eq!(h.db.snapshot().outbox.len(), 1);
+});
+
+async_test!(worker_enqueue_only_accepts_im_targets, {
+    let h = Harness::new();
+    let mut message = im_message("m-1", "t-A", "g-1");
+    message.target = Target::WebInject {
+        session_id: "session-1".into(),
+    };
+    let mut tx = h.db.begin().await.unwrap();
+    let err = h.outbox.enqueue(&mut tx, message).await.unwrap_err();
+    assert!(matches!(err, OutboxError::InvalidMessage(_)));
+    tx.rollback().await.unwrap();
+    assert!(h.db.snapshot().outbox.is_empty());
+});
+
+async_test!(per_agent_serial_strict_seq_order_and_exclusive_dispatch, {
+    let h = Harness::new();
+    // 不同目标（t-A/t-B）但同一 Agent：严格 seq 队首串行，无按目标轮询。
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    h.enqueue(im_message("m-2", "t-B", "g-2")).await;
+    h.enqueue(im_message("m-3", "t-A", "g-1")).await;
+
+    let d1 = h.claim().await.unwrap();
+    assert_eq!(d1.message.message_id, "m-1");
+    // one_dispatching_per_agent：m-1 在途 -> 整个 Agent 阻塞（不同目标的 m-2 也领不到）。
+    assert!(h.claim().await.is_none());
+    h.outbox.mark_delivered(&d1).await.unwrap();
+
+    let d2 = h.claim().await.unwrap();
+    assert_eq!(d2.message.message_id, "m-2"); // 严格 seq，非轮询
+    assert!(h.claim().await.is_none());
+    h.outbox.mark_delivered(&d2).await.unwrap();
+
+    let d3 = h.claim().await.unwrap();
+    assert_eq!(d3.message.message_id, "m-3");
+    h.outbox.mark_delivered(&d3).await.unwrap();
+    assert!(h.claim().await.is_none());
+    assert_eq!(h.row("m-1").status, "done");
+    assert_eq!(h.row("m-2").status, "done");
+    assert_eq!(h.row("m-3").status, "done");
+});
+
+async_test!(agent_head_of_line_backoff_blocks_subsequent_seq, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    h.enqueue(im_message("m-2", "t-A", "g-1")).await;
+    let d1 = h.claim().await.unwrap();
+    let retry_at = h.clock.now() + Duration::from_secs(10);
+    h.outbox.retry(&d1, retry_at).await.unwrap();
+    assert_eq!(h.row("m-1").status, "pending");
+    // Agent 级队头阻塞：队首 m-1 退避中 -> m-2 不得插队。
+    assert!(h.claim().await.is_none());
+    h.clock.advance(Duration::from_secs(11));
+    let again = h.claim().await.unwrap();
+    assert_eq!(again.message.message_id, "m-1");
+    h.outbox.mark_delivered(&again).await.unwrap();
+    let d2 = h.claim().await.unwrap();
+    assert_eq!(d2.message.message_id, "m-2");
+});
+
+async_test!(retry_backoff_blocks_until_due_then_receipt_completes, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let delivery = h.claim().await.unwrap();
+    let retry_at = h.clock.now() + Duration::from_secs(10);
+    h.outbox.retry(&delivery, retry_at).await.unwrap();
+    let row = h.row("m-1");
+    assert_eq!(row.status, "pending");
+    assert_eq!(row.attempts, 1);
+    assert_eq!(row.last_error.as_deref(), Some("send_failed"));
+    // 退避未到期 -> 不可领取。
+    assert!(h.claim().await.is_none());
+    h.clock.advance(Duration::from_secs(11));
+    let again = h.claim().await.unwrap();
+    assert_eq!(again.message.message_id, "m-1");
+    h.outbox
+        .mark_delivered_with_receipt(&again, "remote-9", "receipt-9")
+        .await
+        .unwrap();
+    let row = h.row("m-1");
+    assert_eq!(row.status, "done");
+    assert_eq!(row.provider_message_id.as_deref(), Some("remote-9"));
+    // receipt_ref 无专列；存于 correlation.receipt_ref。
+    assert_eq!(
+        corr_field(&row, "receipt_ref").as_deref(),
+        Some("receipt-9")
+    );
+    // 回执核对走 ledger.sent。
+    assert_eq!(h.ledger_row("m-1").unwrap().status, "sent");
+});
+
+async_test!(retry_budget_exhaustion_moves_to_dead, {
+    let h = Harness::with_params(OutboxParams {
+        max_sends: 2,
+        ..Default::default()
+    });
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let d1 = h.claim().await.unwrap();
+    h.outbox.retry(&d1, h.clock.now()).await.unwrap();
+    assert_eq!(h.row("m-1").status, "pending");
+    let d2 = h.claim().await.unwrap();
+    // 第 2 次失败达到 max_sends=2 -> dead。
+    h.outbox.retry(&d2, h.clock.now()).await.unwrap();
+    let row = h.row("m-1");
+    assert_eq!(row.status, "dead");
+    assert_eq!(row.last_error.as_deref(), Some("retry_budget_exhausted"));
+    assert!(h.claim().await.is_none());
+});
+
+async_test!(unknown_requires_verification_before_resolution, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let delivery = h.claim().await.unwrap();
+    h.outbox
+        .mark_unknown(&delivery, "network_timeout")
+        .await
+        .unwrap();
+    // 无 outbox unknown 状态：保持 dispatching（阻塞同一 Agent）；结果未知改道 ledger。
+    let row = h.row("m-1");
+    assert_eq!(row.status, "dispatching");
+    assert_eq!(row.attempts, 1);
+    assert_eq!(h.ledger_row("m-1").unwrap().status, "maybe_sent");
+    // dispatching 队首不在正常领取候选内，且不得直接置 dead（须先核对）。
+    assert!(h.claim().await.is_none());
+    assert!(matches!(
+        h.outbox.mark_dead(&delivery, "x").await.unwrap_err(),
+        OutboxError::InvalidState
+    ));
+
+    // 核对通道领取（对象是 ledger.maybe_sent）-> 确认未发送 -> 回到 pending 重投。
+    let check = h.outbox.claim_unknown("agent-1").await.unwrap().unwrap();
+    assert_eq!(check.message.message_id, "m-1");
+    h.outbox
+        .resolve_unknown(&check, UnknownResolution::NotSent)
+        .await
+        .unwrap();
+    assert_eq!(h.row("m-1").status, "pending");
+    assert_eq!(h.ledger_row("m-1").unwrap().status, "failed");
+    let redelivery = h.claim().await.unwrap();
+    h.outbox.mark_delivered(&redelivery).await.unwrap();
+    assert_eq!(h.row("m-1").status, "done");
+});
+
+async_test!(unknown_resolutions_delivered_and_dead, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    h.enqueue(im_message("m-2", "t-A", "g-1")).await;
+
+    let d1 = h.claim().await.unwrap();
+    h.outbox.mark_unknown(&d1, "timeout").await.unwrap();
+    let c1 = h.outbox.claim_unknown("agent-1").await.unwrap().unwrap();
+    h.outbox
+        .resolve_unknown(
+            &c1,
+            UnknownResolution::Delivered {
+                remote_id: "remote-1".into(),
+                receipt_ref: "receipt-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let row = h.row("m-1");
+    assert_eq!(row.status, "done");
+    assert_eq!(row.provider_message_id.as_deref(), Some("remote-1"));
+    assert_eq!(
+        corr_field(&row, "receipt_ref").as_deref(),
+        Some("receipt-1")
+    );
+    let ledger = h.ledger_row("m-1").unwrap();
+    assert_eq!(ledger.status, "sent");
+    assert_eq!(ledger.provider_message_id.as_deref(), Some("remote-1"));
+
+    let d2 = h.claim().await.unwrap();
+    h.outbox.mark_unknown(&d2, "timeout").await.unwrap();
+    let c2 = h.outbox.claim_unknown("agent-1").await.unwrap().unwrap();
+    h.outbox
+        .resolve_unknown(
+            &c2,
+            UnknownResolution::Dead {
+                reason: "channel_revoked".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.row("m-2").status, "dead");
+    assert_eq!(h.ledger_row("m-2").unwrap().status, "failed");
+    assert!(h.outbox.claim_unknown("agent-1").await.unwrap().is_none());
+});
+
+async_test!(expired_dispatching_reroutes_to_ledger_not_blind_retry, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let delivery = h.claim().await.unwrap();
+    h.clock.advance(Duration::from_secs(61));
+
+    // 过期租约围栏：complete 与 renew 均被拒。
+    assert!(matches!(
+        h.outbox.mark_delivered(&delivery).await.unwrap_err(),
+        OutboxError::LeaseFenced
+    ));
+    assert!(matches!(
+        h.outbox.renew(&delivery).await.unwrap_err(),
+        OutboxError::LeaseFenced
+    ));
+
+    let report = h.outbox.recover_expired().await.unwrap();
+    assert_eq!(report.unknown_marked, 1);
+    // outbox 保持 dispatching（不盲目重发）；结果未知改道 ledger.maybe_sent。
+    let row = h.row("m-1");
+    assert_eq!(row.status, "dispatching");
+    assert_eq!(row.last_error.as_deref(), Some("lease_expired_unverified"));
+    assert_eq!(h.ledger_row("m-1").unwrap().status, "maybe_sent");
+    // 正常领取拿不到；须核对。
+    assert!(h.claim().await.is_none());
+    assert!(h.outbox.claim_unknown("agent-1").await.unwrap().is_some());
+    // 重复恢复不重复计数（ledger 存在性守卫）。
+    let again = h.outbox.recover_expired().await.unwrap();
+    assert_eq!(again.unknown_marked, 0);
+});
+
+async_test!(renew_extends_delivery_lease, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let delivery = h.claim().await.unwrap();
+    h.clock.advance(Duration::from_secs(50));
+    h.outbox.renew(&delivery).await.unwrap();
+    h.clock.advance(Duration::from_secs(20));
+    // 超过原 TTL 但续租有效 -> 完成仍可用。
+    h.outbox.mark_delivered(&delivery).await.unwrap();
+    assert_eq!(h.row("m-1").status, "done");
+});
+
+async_test!(forged_delivery_is_fenced, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let mut delivery = h.claim().await.unwrap();
+    delivery.lease_id = "forged".into();
+    assert!(matches!(
+        h.outbox.mark_delivered(&delivery).await.unwrap_err(),
+        OutboxError::LeaseFenced
+    ));
+    assert!(matches!(
+        h.outbox.retry(&delivery, h.clock.now()).await.unwrap_err(),
+        OutboxError::LeaseFenced
+    ));
+    assert_eq!(h.row("m-1").status, "dispatching");
+});
+
+async_test!(commit_unknown_leaves_state_unchanged_and_retryable, {
+    let h = Harness::new();
+    let mut tx = h.db.begin().await.unwrap();
+    h.outbox
+        .enqueue_spec(&mut tx, spec(im_message("m-1", "t-A", "g-1")))
+        .await
+        .unwrap();
+    h.db.fail_next_commit();
+    assert!(tx.commit().await.is_err());
+    assert!(h.db.snapshot().outbox.is_empty());
+    // 重试入队成功。
+    let outcome = h.enqueue_spec(spec(im_message("m-1", "t-A", "g-1"))).await;
+    assert!(matches!(outcome, EnqueueOutcome::Accepted { .. }));
+});
+
+async_test!(notification_validates_agent_session_target_and_rate, {
+    let h = Harness::new();
+    // 兼容假设：会话校验用 inbox_events 存在性（seed_session 插入一条最小 inbox 事件）。
+    h.db.seed_session("agent-1", "session-1");
+    h.db.seed_session("agent-1", "session-closed");
+    let notifier = PgNotification::new(
+        PgOutbox::new(h.db.clone(), "tenant-a", "w-1").with_clock(h.clock.clone()),
+        "agent-1",
+    )
+    .with_clock(h.clock.clone());
+
+    // 正常发送与幂等重复。
+    let message = im_message("n-1", "t-A", "g-1");
+    assert!(matches!(
+        notifier.send_checked(message.clone()).await.unwrap(),
+        SendOutcome::Accepted { .. }
+    ));
+    assert_eq!(
+        notifier.send_checked(message).await.unwrap(),
+        SendOutcome::Duplicate
+    );
+
+    // Agent 绑定不匹配。
+    let mut other_agent = im_message("n-2", "t-A", "g-1");
+    other_agent.agent_id = "agent-2".into();
+    assert!(matches!(
+        notifier.send_checked(other_agent).await.unwrap_err(),
+        OutboxError::Forbidden(_)
+    ));
+    // 会话不属于该 Agent（inbox_events 无此 agent+session）。
+    let mut unknown_session = im_message("n-3", "t-A", "g-1");
+    unknown_session.session_id = "session-x".into();
+    assert!(matches!(
+        notifier.send_checked(unknown_session).await.unwrap_err(),
+        OutboxError::Forbidden(_)
+    ));
+    // 缺口：关闭状态无数据源，故存在性假设下已播种的 session-closed 被接受
+    // （无法区分关闭）。本次发送消耗一个限流令牌。
+    let mut closed = im_message("n-4", "t-A", "g-1");
+    closed.session_id = "session-closed".into();
+    assert!(matches!(
+        notifier.send_checked(closed).await.unwrap(),
+        SendOutcome::Accepted { .. }
+    ));
+    // 目标白名单：审批卡不得走通知通道。
+    let mut card = im_message("n-5", "t-A", "g-1");
+    card.target = Target::ImCard {
+        recipient: "g-1".into(),
+        call_id: "call-1".into(),
+    };
+    assert!(matches!(
+        notifier.send_checked(card).await.unwrap_err(),
+        OutboxError::Forbidden(_)
+    ));
+
+    // 限流：窗口内满 10 条后拒绝（n-1、其重放、n-4(closed) 各耗 1 令牌共 3；再 7 条达 10）。
+    for index in 0..7 {
+        let message = im_message(&format!("rate-{index}"), "t-A", "g-1");
+        notifier.send_checked(message).await.unwrap();
+    }
+    let overflow = im_message("rate-overflow", "t-A", "g-1");
+    assert!(matches!(
+        notifier.send_checked(overflow).await.unwrap_err(),
+        OutboxError::RateLimited
+    ));
+    // 窗口滑出后恢复。
+    h.clock.advance(Duration::from_secs(61));
+    let after = im_message("rate-after", "t-A", "g-1");
+    assert!(matches!(
+        notifier.send_checked(after).await.unwrap(),
+        SendOutcome::Accepted { .. }
+    ));
+    assert_eq!(
+        corr_field(&h.row("n-1"), "kind").as_deref(),
+        Some("notification")
+    );
+});
+
+async_test!(http_send_maps_outcomes_and_errors, {
+    let h = Harness::new();
+    h.db.seed_session("agent-1", "session-1");
+    let notifier = PgNotification::new(
+        PgOutbox::new(h.db.clone(), "tenant-a", "w-1").with_clock(h.clock.clone()),
+        "agent-1",
+    )
+    .with_clock(h.clock.clone());
+
+    let body = br#"{"session_id":"session-1","message_id":"http-1","thread_id":"t-A","payload":{"text":"hi"}}"#;
+    let response = handle_send(&notifier, "agent-1", body).await;
+    assert_eq!(response.status, 202);
+    let parsed = crate::inbox::json::Json::parse(&response.body).unwrap();
+    assert_eq!(parsed.str_field("status"), Some("accepted"));
+    assert_eq!(
+        parsed.get("duplicate"),
+        Some(&crate::inbox::json::Json::Bool(false))
+    );
+    assert!(matches!(
+        parsed.get("seq"),
+        Some(crate::inbox::json::Json::Number(_))
+    ));
+
+    // 重放 -> duplicate:true。
+    let response = handle_send(&notifier, "agent-1", body).await;
+    assert_eq!(response.status, 202);
+    let parsed = crate::inbox::json::Json::parse(&response.body).unwrap();
+    assert_eq!(
+        parsed.get("duplicate"),
+        Some(&crate::inbox::json::Json::Bool(true))
+    );
+
+    // 非法 body -> 400；未知会话 -> 403。
+    assert_eq!(
+        handle_send(&notifier, "agent-1", b"not json").await.status,
+        400
+    );
+    let forbidden =
+        br#"{"session_id":"session-x","message_id":"http-2","thread_id":"t-A","payload":{}}"#;
+    assert_eq!(
+        handle_send(&notifier, "agent-1", forbidden).await.status,
+        403
+    );
+});
+
+async_test!(tenant_isolation_between_outbox_databases, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let other_db = FakeDb::new();
+    let other = PgOutbox::new(other_db.clone(), "tenant-b", "w-1");
+    let mut tx = other_db.begin().await.unwrap();
+    other
+        .enqueue(&mut tx, im_message("m-1", "t-A", "g-1"))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // 两个租户库相互独立：同一 stable_id 互不干扰（隔离边界即库边界）。
+    assert_eq!(h.db.snapshot().outbox.len(), 1);
+    assert_eq!(other_db.snapshot().outbox.len(), 1);
+    assert!(other.claim_next("agent-1").await.unwrap().is_some());
+    assert_eq!(h.row("m-1").status, "pending");
+});
