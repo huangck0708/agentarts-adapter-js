@@ -5,13 +5,12 @@
 //! 原因：Data API 响应只返回列名与值数组、**不返回列类型**，无法把单元格忠实还原为
 //! [`Value`] 的 `TimestampMicros` / `Json` / `BigIntArray` 等类型（待决 Q9/Q10）。
 //!
-//! 因此本模块的 [`DataApiLakeBase`] 是**运维/DDL 通道**，语义上有两条硬限制：
-//! 1. **无事务原子性**：每条语句即时自动提交执行；`commit` 为空操作，`rollback`
-//!    **不可撤销**已执行语句（§7 迁移降级口径：拆幂等单语句逐条 execute）。调用方
-//!    必须使用幂等语句，不得依赖回滚。
-//! 2. **行类型为尽力重建**：[`DataApiTx::query`] 按 JSON 形态启发式映射单元格
-//!    （整数→BigInt、字符串→Text、对象/数组→Json、时间戳退回 Text），**不得**把本
-//!    类型接入 Inbox/Outbox 事务存储（那些消费方依赖类型化访问器）。
+//! 因此本模块**只暴露 [`DataApiClient`]**（单语句执行 + 参数渲染），刻意不实现
+//! [`super::LakeBase`]/[`super::Transaction`]：Data API 每条语句即时自动提交，`rollback` 不可撤销，
+//! 且单元格无法类型化还原。若把它接成事务存储，调用方会误以为拿到原子性与强类型行，
+//! 在数据面产生静默错误——直接删除该实现比保留「文档警告型」适配器更难被误用。
+//! 运维/DDL/迁移降级场景请直接调用 [`DataApiClient::execute_sql`] /
+//! [`DataApiClient::execute_statement`]，并按 §7 口径拆成幂等单语句。
 //!
 //! 请求签名见 [`super::sign`]（V11-HMAC-SHA256，与 agentarts-sdk 数据面签名器逐字节
 //! 对拍；不签名 body/query，payload 恒为 UNSIGNED-PAYLOAD）；凭据见
@@ -20,7 +19,7 @@
 use super::config::{ConfigError, DataApiConfig, split_url};
 use super::credential::{CredentialError, CredentialProvider};
 use super::sign::{SignRequest, format_sdk_date, sign};
-use super::{LakeBase, Row, SqlTransaction, Statement, Transaction, Value};
+use super::{Statement, Value};
 use crate::inbox::json::{Json, write_json_string};
 use std::fmt;
 use std::sync::Arc;
@@ -401,91 +400,6 @@ fn number_field(value: &Json, key: &str) -> Option<i64> {
     }
 }
 
-/// 运维 / DDL / 迁移降级通道的 [`LakeBase`] 实现。
-///
-/// **不要**把本类型接入 Inbox/Outbox 事务存储：无事务原子性、`rollback` 不可撤销、
-/// 行类型为尽力重建（见模块文档）。事务数据面走 PG 直连（D11）。
-pub struct DataApiLakeBase {
-    client: Arc<DataApiClient>,
-}
-
-impl DataApiLakeBase {
-    pub fn new(client: Arc<DataApiClient>) -> Self {
-        Self { client }
-    }
-
-    /// 从环境变量构造（endpoint/workspace/lakebase + 凭据链 env→profile→元数据委托；需 `http` feature）。
-    #[cfg(feature = "http")]
-    pub fn from_env() -> Result<Self, DataApiError> {
-        let config = DataApiConfig::from_env()?;
-        let credentials = super::credential::CredentialProviderChain::default_chain();
-        let client = DataApiClient::new(config, Arc::new(credentials));
-        Ok(Self::new(Arc::new(client)))
-    }
-
-    pub fn client(&self) -> &DataApiClient {
-        &self.client
-    }
-}
-
-impl LakeBase for DataApiLakeBase {
-    type Error = DataApiError;
-    type Tx = DataApiTx;
-
-    fn begin(&self) -> impl Future<Output = Result<Self::Tx, Self::Error>> + Send {
-        let client = self.client.clone();
-        async move { Ok(DataApiTx { client }) }
-    }
-}
-
-/// 运维通道事务对象：语句即时执行，`commit`/`rollback` 为空操作（无原子性）。
-pub struct DataApiTx {
-    client: Arc<DataApiClient>,
-}
-
-impl Transaction for DataApiTx {
-    type Error = DataApiError;
-
-    async fn commit(self) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    async fn rollback(self) -> Result<(), Self::Error> {
-        // 已执行语句不可撤销；调用方须使用幂等语句（§7 迁移降级口径）。
-        Ok(())
-    }
-}
-
-impl SqlTransaction for DataApiTx {
-    async fn execute(&mut self, statement: Statement) -> Result<u64, Self::Error> {
-        let response = self.client.execute_statement(&statement)?;
-        Ok(response.row_count.max(0) as u64)
-    }
-
-    async fn query(&mut self, statement: Statement) -> Result<Vec<Row>, Self::Error> {
-        let response = self.client.execute_statement(&statement)?;
-        Ok(response
-            .rows
-            .iter()
-            .map(|cells| Row(cells.iter().map(cell_to_value).collect()))
-            .collect())
-    }
-}
-
-/// 尽力把 JSON 单元格映射回 [`Value`]（Data API 不返回列类型，见模块文档）。
-fn cell_to_value(cell: &Json) -> Value {
-    match cell {
-        Json::Null => Value::Null,
-        Json::Bool(flag) => Value::Bool(*flag),
-        Json::Number(raw) => match raw.parse::<i64>() {
-            Ok(number) => Value::BigInt(number),
-            Err(_) => Value::Text(raw.clone()),
-        },
-        Json::String(text) => Value::Text(text.clone()),
-        Json::Array(_) | Json::Object(_) => Value::Json(cell.canonical()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,39 +617,31 @@ mod tests {
     }
 
     #[test]
-    fn query_maps_cells_heuristically() {
+    fn execute_statement_exposes_rows_and_row_count() {
         let transport = FakeTransport::ok(
             r#"{"columns":["a","b","c","d","e"],"rows":[[null,true,42,"txt",{"k":1}]],"row_count":1,"is_select":true}"#,
         );
-        let api = Arc::new(client(transport));
-        let db = DataApiLakeBase::new(api);
-        let mut tx = crate::lakebase::fake::block_on(db.begin()).unwrap();
-        let rows =
-            crate::lakebase::fake::block_on(tx.query(Statement::new("t", "SELECT 1", vec![])))
-                .unwrap();
-        let row = &rows[0];
-        assert!(row.is_null(0));
-        assert_eq!(row.get(1), Some(&Value::Bool(true)));
-        assert_eq!(row.int(2), Some(42));
-        assert_eq!(row.text(3), Some("txt"));
-        assert!(matches!(row.get(4), Some(Value::Json(_))));
-        crate::lakebase::fake::block_on(tx.commit()).unwrap();
+        let api = client(transport);
+        let response = api
+            .execute_statement(&Statement::new("t", "SELECT 1", vec![]))
+            .unwrap();
+        assert_eq!(response.row_count, 1);
+        assert!(response.is_select);
+        assert_eq!(response.rows.len(), 1);
+        // Data API 不做类型化还原，调用方拿到的仍是原始 JSON 值（这正是禁止把它
+        // 接成事务存储的原因，见模块文档）。
+        assert!(matches!(response.rows[0][2], Json::Number(_)));
     }
 
     #[test]
-    fn execute_returns_row_count_and_commit_is_noop() {
+    fn execute_statement_reports_affected_rows() {
         let transport =
             FakeTransport::ok(r#"{"columns":[],"rows":[],"row_count":3,"is_select":false}"#);
-        let api = Arc::new(client(transport));
-        let db = DataApiLakeBase::new(api);
-        let mut tx = crate::lakebase::fake::block_on(db.begin()).unwrap();
-        let affected = crate::lakebase::fake::block_on(tx.execute(Statement::new(
-            "t",
-            "UPDATE t SET x=1",
-            vec![],
-        )))
-        .unwrap();
-        assert_eq!(affected, 3);
-        crate::lakebase::fake::block_on(tx.rollback()).unwrap();
+        let api = client(transport);
+        let response = api
+            .execute_statement(&Statement::new("t", "UPDATE t SET x=1", vec![]))
+            .unwrap();
+        assert_eq!(response.row_count, 3);
+        assert!(!response.is_select);
     }
 }

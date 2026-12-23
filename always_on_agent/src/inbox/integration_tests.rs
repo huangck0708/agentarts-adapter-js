@@ -226,6 +226,28 @@ async_test!(claim_is_single_active_per_agent, {
     assert!(worker_a.claim("agent-1").await.unwrap().is_none());
 });
 
+async_test!(claimed_leases_are_bounded_by_ttl, {
+    let db = FakeDb::new();
+    let clock = FakeClock::new(T0 + Duration::from_secs(1_000));
+    let writer = inbox_at(&db, "w-1", clock.clone());
+    writer.enqueue(user_event("im-1", "hello")).await.unwrap();
+    let _first = writer.claim("agent-1").await.unwrap().unwrap();
+    assert_eq!(writer.tracked_leases(), 1);
+
+    // 租约过期、事件重新可领取；过期条目在下次领取成功时被清理（长期运行不会无界增长）。
+    clock.advance(Duration::from_secs(61));
+    assert_eq!(writer.recover_expired().await.unwrap().requeued, 1);
+    let again = writer.claim("agent-1").await.unwrap().unwrap();
+    assert_eq!(again.events.len(), 1);
+    assert_eq!(writer.tracked_leases(), 1);
+
+    // complete 不主动删除进程内条目（调用方提交失败后仍需合法重试），只靠 TTL 淘汰。
+    let mut tx = db.begin().await.unwrap();
+    writer.complete(&mut tx, &again).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(writer.tracked_leases(), 1);
+});
+
 async_test!(complete_requires_live_lease_and_is_idempotent_safe, {
     let db = FakeDb::new();
     let clock = FakeClock::new(T0 + Duration::from_secs(1_000));

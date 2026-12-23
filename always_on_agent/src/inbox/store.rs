@@ -91,6 +91,8 @@ pub trait ScopedInboxWriter {
 struct ClaimedLease {
     agent_id: String,
     seqs: Vec<i64>,
+    /// 租约到期时刻；complete 不删除条目（提交结果未知时可重试），过期后由新 claim 淘汰。
+    expires_at: SystemTime,
 }
 
 /// Inbox 的 LakeBase 存储实现。租户隔离 = 每租户一库；`tenant_id` 为进程绑定租户，
@@ -135,6 +137,15 @@ impl<Db> PgInbox<Db> {
     pub fn tenant_id(&self) -> &str {
         &self.tenant_id
     }
+
+    /// 仅供测试观察进程内租约表规模（验证过期条目会被淘汰，不再无界增长）。
+    #[cfg(test)]
+    pub(crate) fn tracked_leases(&self) -> usize {
+        self.claims
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
 }
 
 // ---- SQL 语句（PostgreSQL 方言，$n 绑定；显式 RETURNING 列序）----
@@ -156,9 +167,10 @@ const SELECT_APPROVAL_DECISION: &str = "SELECT payload FROM inbox.inbox_events \
 WHERE agent_id=$1 AND event_type='approval_reply' AND session_id=$2 \
 AND payload->>'call_id'=$3 ORDER BY seq LIMIT 1";
 
-/// Agent 级单活（应用层）：是否存在其他持有者的未过期 processing 租约？
+/// Agent 级单活（应用层）：是否存在任何未过期的 processing 租约？不看持有者——
+/// 同一 worker 的重复 claim 也必须被阻塞，否则进程内会同时持有两份租约。
 const SELECT_ACTIVE_LEASE: &str = "SELECT 1 FROM inbox.inbox_events \
-WHERE agent_id=$1 AND status='processing' AND lease_expires_at > $2 AND lease_owner <> $3 LIMIT 1";
+WHERE agent_id=$1 AND status='processing' AND lease_expires_at > $2 LIMIT 1";
 
 const SELECT_PENDING: &str = "SELECT seq, event_type, session_id, source_type, \
 source_metadata, payload, created_at, extra_metadata FROM inbox.inbox_events \
@@ -489,11 +501,7 @@ where
             .query(Statement::new(
                 "inbox.select_active_lease",
                 SELECT_ACTIVE_LEASE,
-                vec![
-                    Value::text(agent_id),
-                    Value::timestamp(now),
-                    Value::text(&self.worker_id),
-                ],
+                vec![Value::text(agent_id), Value::timestamp(now)],
             ))
             .await
             .map_err(InboxError::Storage)?;
@@ -557,7 +565,9 @@ where
             .map_err(InboxError::Storage)?;
         if affected != seqs.len() as u64 {
             let _ = tx.rollback().await;
-            return Err(InboxError::LeaseFenced);
+            // 竞争失败说明另一个 claim 先取走了其中一条：这是常规重试，不是租约丢失。
+            // 返回 None 让调用方下一轮重新读取待处理队列，避免把良性竞争当故障上报。
+            return Ok(None);
         }
         commit_map(tx.commit().await)?;
 
@@ -566,16 +576,20 @@ where
             .filter(|(seq, _)| seqs.contains(seq))
             .map(|(_, event)| event)
             .collect();
-        self.claims
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
+        {
+            let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+            // 过期条目淘汰：complete 不删除（提交结果未知时允许重试），只能靠 TTL
+            // 回收；不清理会让进程内租约表随长跑无界增长。
+            claims.retain(|_, lease| lease.expires_at > now);
+            claims.insert(
                 lease_id.clone(),
                 ClaimedLease {
                     agent_id: agent_id.to_owned(),
                     seqs,
+                    expires_at: expires,
                 },
             );
+        }
         Ok(Some(Claim {
             agent_id: agent_id.to_owned(),
             lease_id,

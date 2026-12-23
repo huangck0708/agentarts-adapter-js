@@ -8,6 +8,7 @@
 //! 无紧急插队、依赖或按目标轮询。
 use super::notification::{CheckedNotificationWriter, PgNotification, SendOutcome};
 use super::notification_api::handle_send;
+use super::reconciler::{ReconcileOutcome, RemoteLedger, RemoteReceipt, UnknownReconciler};
 use super::store::{
     EnqueueOutcome, OutboundMessage, OutboxConsumerExt, OutboxError, OutboxSpecWriter, PgOutbox,
     UnknownResolution,
@@ -239,7 +240,8 @@ async_test!(unknown_requires_verification_before_resolution, {
     // 无 outbox unknown 状态：保持 dispatching（阻塞同一 Agent）；结果未知改道 ledger。
     let row = h.row("m-1");
     assert_eq!(row.status, "dispatching");
-    assert_eq!(row.attempts, 1);
+    // 结果未知不计入发送失败尝试（attempts 只由 retry/dead 递增）。
+    assert_eq!(row.attempts, 0);
     assert_eq!(h.ledger_row("m-1").unwrap().status, "maybe_sent");
     // dispatching 队首不在正常领取候选内，且不得直接置 dead（须先核对）。
     assert!(h.claim().await.is_none());
@@ -337,6 +339,120 @@ async_test!(expired_dispatching_reroutes_to_ledger_not_blind_retry, {
     // 重复恢复不重复计数（ledger 存在性守卫）。
     let again = h.outbox.recover_expired().await.unwrap();
     assert_eq!(again.unknown_marked, 0);
+});
+
+enum LedgerReply {
+    Delivered(RemoteReceipt),
+    NotSent,
+    Failing(&'static str),
+}
+
+struct StubLedger(LedgerReply);
+
+impl RemoteLedger for StubLedger {
+    type Error = &'static str;
+
+    fn lookup(
+        &self,
+        _agent_id: &str,
+        _message_id: &str,
+    ) -> impl std::future::Future<Output = Result<Option<RemoteReceipt>, Self::Error>> + Send {
+        let reply = match &self.0 {
+            LedgerReply::Delivered(receipt) => Ok(Some(receipt.clone())),
+            LedgerReply::NotSent => Ok(None),
+            LedgerReply::Failing(reason) => Err(*reason),
+        };
+        async move { reply }
+    }
+}
+
+fn reconciler(h: &Harness) -> UnknownReconciler<FakeDb> {
+    UnknownReconciler::new(
+        PgOutbox::new(h.db.clone(), "tenant-a", "w-1").with_clock(h.clock.clone()),
+    )
+}
+
+async_test!(reconciler_settles_unknown_delivery_from_ledger, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let delivery = h.claim().await.unwrap();
+    h.outbox.mark_unknown(&delivery, "timeout").await.unwrap();
+
+    let ledger = StubLedger(LedgerReply::Delivered(RemoteReceipt {
+        remote_id: "remote-7".into(),
+        receipt_ref: "receipt-7".into(),
+    }));
+    let outcome = reconciler(&h)
+        .reconcile_once(&ledger, "agent-1")
+        .await
+        .unwrap();
+    assert_eq!(outcome, ReconcileOutcome::Delivered { seq: delivery.seq });
+    let row = h.row("m-1");
+    assert_eq!(row.status, "done");
+    assert_eq!(row.provider_message_id.as_deref(), Some("remote-7"));
+    assert_eq!(h.ledger_row("m-1").unwrap().status, "sent");
+
+    // 队列已无待核实行。
+    assert_eq!(
+        reconciler(&h)
+            .reconcile_once(&StubLedger(LedgerReply::NotSent), "agent-1")
+            .await
+            .unwrap(),
+        ReconcileOutcome::Idle
+    );
+});
+
+async_test!(reconciler_requeues_after_expired_lease_when_absent, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let delivery = h.claim().await.unwrap();
+    h.clock.advance(Duration::from_secs(61));
+
+    // 过期租约先改道 ledger，再由对账确认未发送 -> 回到 pending 重投。
+    let outcomes = reconciler(&h)
+        .maintain_once(&StubLedger(LedgerReply::NotSent), "agent-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        outcomes.first(),
+        Some(&ReconcileOutcome::NotSent { seq: delivery.seq })
+    );
+    assert_eq!(h.row("m-1").status, "pending");
+    assert_eq!(h.row("m-1").attempts, 0);
+    assert_eq!(h.ledger_row("m-1").unwrap().status, "failed");
+    assert!(h.claim().await.is_some());
+});
+
+async_test!(reconciler_defers_then_abandons_after_ttl, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let delivery = h.claim().await.unwrap();
+    h.outbox.mark_unknown(&delivery, "timeout").await.unwrap();
+    let reconciler = reconciler(&h);
+
+    // 远端查询失败不等于未发送：TTL 内保持 maybe_sent，不重发也不判死。
+    let deferred = reconciler
+        .reconcile_once(&StubLedger(LedgerReply::Failing("ledger 503")), "agent-1")
+        .await
+        .unwrap();
+    match deferred {
+        ReconcileOutcome::Deferred { seq, reason } => {
+            assert_eq!(seq, delivery.seq);
+            assert!(reason.contains("503"));
+        }
+        other => panic!("expected Deferred, got {other:?}"),
+    }
+    assert_eq!(h.row("m-1").status, "dispatching");
+    assert_eq!(h.ledger_row("m-1").unwrap().status, "maybe_sent");
+
+    h.clock.advance(Duration::from_secs(1_801));
+    let abandoned = reconciler
+        .reconcile_once(&StubLedger(LedgerReply::Failing("ledger 503")), "agent-1")
+        .await
+        .unwrap();
+    assert_eq!(abandoned, ReconcileOutcome::Abandoned { seq: delivery.seq });
+    assert_eq!(h.row("m-1").status, "dead");
+    assert_eq!(h.ledger_row("m-1").unwrap().status, "failed");
 });
 
 async_test!(renew_extends_delivery_lease, {
@@ -437,8 +553,9 @@ async_test!(notification_validates_agent_session_target_and_rate, {
         OutboxError::Forbidden(_)
     ));
 
-    // 限流：窗口内满 10 条后拒绝（n-1、其重放、n-4(closed) 各耗 1 令牌共 3；再 7 条达 10）。
-    for index in 0..7 {
+    // 限流：窗口内满 10 条后拒绝（n-1 与 n-4(closed) 共 2 条；重复重放不落行不计数，
+    // 再 8 条达 10）。
+    for index in 0..8 {
         let message = im_message(&format!("rate-{index}"), "t-A", "g-1");
         notifier.send_checked(message).await.unwrap();
     }
@@ -502,6 +619,23 @@ async_test!(http_send_maps_outcomes_and_errors, {
     assert_eq!(
         handle_send(&notifier, "agent-1", forbidden).await.status,
         403
+    );
+
+    // thread_id 缺省表示会话本身（空值），不得改写为执行会话 ID。
+    let no_thread = br#"{"session_id":"session-1","message_id":"http-3","payload":{"text":"hi"}}"#;
+    assert_eq!(
+        handle_send(&notifier, "agent-1", no_thread).await.status,
+        202
+    );
+    assert_eq!(
+        corr_field(&h.row("http-3"), "thread_id").as_deref(),
+        Some("")
+    );
+    // 显式空串同样是合法的「会话本身」。
+    let empty_thread = br#"{"session_id":"session-1","message_id":"http-4","thread_id":"","payload":{"text":"hi"}}"#;
+    assert_eq!(
+        handle_send(&notifier, "agent-1", empty_thread).await.status,
+        202
     );
 });
 

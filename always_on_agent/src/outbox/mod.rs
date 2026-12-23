@@ -2,11 +2,13 @@
 
 pub mod notification;
 pub mod notification_api;
+pub mod reconciler;
 pub mod recovery;
 pub mod scheduler;
 pub mod store;
 
 pub use notification::{CheckedNotificationWriter, PgNotification, SendOutcome};
+pub use reconciler::{ReconcileOutcome, RemoteLedger, RemoteReceipt, UnknownReconciler};
 pub use recovery::OutboxRecoveryReport;
 pub use scheduler::OutboxParams;
 pub use store::{

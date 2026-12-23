@@ -11,6 +11,7 @@
 //! 通知会话校验用 inbox_events 存在性。
 
 use super::{LakeBase, Row, SqlTransaction, Statement, Transaction, Value};
+use crate::inbox::json::Json;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -521,12 +522,12 @@ impl FakeTx {
                 Ok((0, rows))
             }
             "inbox.select_active_lease" => {
-                let (agent, now, worker) = (text(p, 0), micros(p, 1), text(p, 2));
+                // 与实现一致：任何未过期 processing 租约都阻塞（不看持有者）。
+                let (agent, now) = (text(p, 0), micros(p, 1));
                 let active = self.state.inbox.iter().any(|row| {
                     row.agent_id == agent
                         && row.status == "processing"
                         && row.lease_expires_at.map(|v| v > now).unwrap_or(false)
-                        && row.lease_owner.as_deref() != Some(worker.as_str())
                 });
                 let rows = if active {
                     vec![Row(vec![Value::BigInt(1)])]
@@ -753,20 +754,34 @@ impl FakeTx {
                 });
                 Ok((1, vec![Row(vec![Value::BigInt(seq)])]))
             }
+            "outbox.claim_dispatching" => {
+                let agent = text(p, 0);
+                let in_flight = self
+                    .state
+                    .outbox
+                    .iter()
+                    .any(|row| row.agent_id == agent && row.status == "dispatching");
+                let rows = if in_flight {
+                    vec![Row(vec![Value::BigInt(1)])]
+                } else {
+                    Vec::new()
+                };
+                Ok((0, rows))
+            }
             "outbox.claim_candidates" => {
                 let agent = text(p, 0);
+                // LIMIT $2：历史积压不整表加载（与 store.rs 的 CLAIM_SCAN_LIMIT 对齐）。
+                let limit = int(p, 1).max(0) as usize;
                 let mut rows: Vec<&OutboxRow> = self
                     .state
                     .outbox
                     .iter()
-                    .filter(|row| {
-                        row.agent_id == agent
-                            && matches!(row.status.as_str(), "pending" | "dispatching")
-                    })
+                    .filter(|row| row.agent_id == agent && row.status == "pending")
                     .collect();
                 rows.sort_by_key(|row| row.seq);
                 let rows = rows
                     .into_iter()
+                    .take(limit)
                     .map(|row| {
                         Row(vec![
                             Value::BigInt(row.seq),
@@ -967,7 +982,8 @@ impl FakeTx {
                 Ok((affected, Vec::new()))
             }
             "outbox.mark_unknown" => {
-                // outbox 保持 dispatching（保留租约，阻塞同一 Agent）；记录 last_error/attempts。
+                // outbox 保持 dispatching（保留租约，阻塞同一 Agent）；只记录 last_error。
+                // attempts 只计实际投递尝试，状态记账不消耗发送预算（与实现一致）。
                 let (agent, seq, reason, now, token) =
                     (text(p, 0), int(p, 1), text(p, 2), micros(p, 3), text(p, 4));
                 let affected = match self.outbox_row_mut(&agent, seq) {
@@ -976,7 +992,6 @@ impl FakeTx {
                             && row.lease_token.as_deref() == Some(token.as_str()) =>
                     {
                         row.last_error = Some(reason);
-                        row.attempts += 1;
                         row.updated_at = now;
                         1
                     }
@@ -1013,6 +1028,17 @@ impl FakeTx {
                     .collect();
                 Ok((0, rows))
             }
+            "outbox.select_updated_at" => {
+                let (agent, stable_id) = (text(p, 0), text(p, 1));
+                let rows = self
+                    .state
+                    .outbox
+                    .iter()
+                    .filter(|row| row.agent_id == agent && row.stable_id == stable_id)
+                    .map(|row| Row(vec![Value::TimestampMicros(row.updated_at)]))
+                    .collect();
+                Ok((0, rows))
+            }
             "outbox.resolve_delivered" => {
                 let (agent, seq, now, provider) = (text(p, 0), int(p, 1), micros(p, 2), text(p, 3));
                 let receipt_json = json_bytes(p, 4);
@@ -1034,10 +1060,17 @@ impl FakeTx {
             }
             "outbox.resolve_not_sent" => {
                 let (agent, seq, now) = (text(p, 0), int(p, 1), micros(p, 2));
+                // 真库 next_attempt_at 是 NOT NULL；Fake 显式拒绝 NULL，避免测试替身
+                // 容忍真库必然失败的写法（P0-2 的回归保护）。
+                if p.get(2).map(|value| value.is_null()).unwrap_or(true) {
+                    return Err(FakeError(
+                        "outbox.resolve_not_sent: next_attempt_at violated NOT NULL".into(),
+                    ));
+                }
                 let affected = match self.outbox_row_mut(&agent, seq) {
                     Some(row) => {
                         row.status = "pending".into();
-                        row.next_attempt_at = None;
+                        row.next_attempt_at = Some(now);
                         row.lease_owner = None;
                         row.lease_token = None;
                         row.lease_expires_at = None;
@@ -1284,7 +1317,25 @@ impl FakeTx {
                     ])],
                 ))
             }
-            // ---- 通知会话存在性（inbox_events agent+session）----
+            // ---- 通知会话存在性（inbox_events agent+session）与限流 ----
+            "notification.lock_agent" => {
+                // pg_advisory_xact_lock 不产生数据，仅需成功返回一行占位。
+                Ok((0, vec![Row(vec![Value::Null])]))
+            }
+            "notification.count_recent" => {
+                let (agent, since) = (text(p, 0), micros(p, 1));
+                let count = self
+                    .state
+                    .outbox
+                    .iter()
+                    .filter(|row| {
+                        row.agent_id == agent
+                            && row.created_at > since
+                            && correlation_kind(&row.correlation).as_deref() == Some("notification")
+                    })
+                    .count();
+                Ok((0, vec![Row(vec![Value::BigInt(count as i64)])]))
+            }
             "notification.session_exists" => {
                 let (agent, session) = (text(p, 0), text(p, 1));
                 let exists = self.state.inbox.iter().any(|row| {
@@ -1310,6 +1361,14 @@ impl SqlTransaction for FakeTx {
     async fn query(&mut self, statement: Statement) -> Result<Vec<Row>, Self::Error> {
         self.dispatch(statement).map(|(_, rows)| rows)
     }
+}
+
+/// 从 correlation jsonb 取 kind（仅测试替身按语义统计通知条数）。
+fn correlation_kind(correlation: &[u8]) -> Option<String> {
+    Json::parse(correlation)
+        .ok()?
+        .str_field("kind")
+        .map(str::to_owned)
 }
 
 /// 测试用固定时钟。

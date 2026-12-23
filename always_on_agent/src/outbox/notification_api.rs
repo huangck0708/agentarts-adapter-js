@@ -62,6 +62,8 @@ where
     let field = |key: &str| request.str_field(key).unwrap_or_default().to_owned();
     let session_id = field("session_id");
     let message_id = field("message_id");
+    // thread_id 缺省 / 空串均表示「会话本身」（投递契约：线程缺失用明确空值表示，
+    // 不得用执行会话 ID 替代）。
     let thread_id = field("thread_id");
     let Some(payload) = request.get("payload") else {
         return error(400, "invalid_message", false);

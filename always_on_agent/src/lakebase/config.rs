@@ -155,20 +155,47 @@ pub fn split_url(url: &str) -> Option<(String, String)> {
     Some((host.to_owned(), path.to_owned()))
 }
 
-/// 从 endpoint 主机名推导 V11 区域：`service.region.myhuaweicloud.com` 形态
-/// （≥4 段）取第二段；裸 IP/自定义域名（段数不足）推导不出，返回空串，由调用方
-/// 显式配置区域。仅去端口后按 `.` 分段，不做区域合法性猜测。
+/// 从 endpoint 主机名推导 V11 区域：逐 label 扫描，取第一个形如区域标签的段
+/// （`cn-north-4` / `ap-southeast-1`）。endpoint 可能带 uuid 前缀、service 前缀或
+/// 多级子域，区域不在固定位置，不能按「第二段」取值；裸 IP / 自定义域名没有区域
+/// 标签时返回空串，由调用方显式配置区域。
 fn derive_region(endpoint: &str) -> String {
     let Some((host, _)) = split_url(endpoint) else {
         return String::new();
     };
     let host = host.split(':').next().unwrap_or(&host);
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() >= 4 {
-        labels[1].to_owned()
-    } else {
-        String::new()
+    host.split('.')
+        .find(|label| is_region_label(label))
+        .map(str::to_owned)
+        .unwrap_or_default()
+}
+
+/// 区域标签：2-4 个小写字母开头 + 至少一个「小写字母/数字」中间段 + 末段全数字。
+/// 例：cn-north-4、ap-southeast-1。uuid 段（字母数字混合、末段非纯数字）与
+/// myhuaweicloud.com 等普通域名段不会命中。
+fn is_region_label(label: &str) -> bool {
+    let mut parts = label.split('-');
+    let Some(head) = parts.next() else {
+        return false;
+    };
+    if !(2..=4).contains(&head.len()) || !head.chars().all(|c| c.is_ascii_lowercase()) {
+        return false;
     }
+    let mut tails: Vec<&str> = parts.collect();
+    if tails.len() < 2 {
+        return false;
+    }
+    let Some(number) = tails.pop() else {
+        return false;
+    };
+    !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit())
+        && tails.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
 }
 
 /// 轻量 UUID 校验：36 字符、连字符位于 8/13/18/23，其余为十六进制。
@@ -252,6 +279,25 @@ mod tests {
         // 自定义域名段数不足，推导不出区域（留空，执行时校验）。
         let custom = DataApiConfig::new("https://h.example/base/", WS, LB).unwrap();
         assert_eq!(custom.region, "");
+    }
+
+    #[test]
+    fn derives_region_with_uuid_prefix_or_port() {
+        // 新格式 endpoint 在域名前加 uuid 段，区域不在第二段。
+        let prefixed = DataApiConfig::new(
+            "https://550e8400-e29b-41d4-a716-446655440000.agentarts.cn-north-4.myhuaweicloud.com",
+            WS,
+            LB,
+        )
+        .unwrap();
+        assert_eq!(prefixed.region, "cn-north-4");
+        let port = DataApiConfig::new(
+            "https://lakebase.ap-southeast-1.myhuaweicloud.com:8443",
+            WS,
+            LB,
+        )
+        .unwrap();
+        assert_eq!(port.region, "ap-southeast-1");
     }
 
     #[test]

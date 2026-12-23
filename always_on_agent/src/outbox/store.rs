@@ -194,6 +194,13 @@ impl<Db> PgOutbox<Db> {
 
 // ---- SQL 语句（outbox_messages / ledger 列；无 tenant_id）----
 
+// 每 Agent 单活：存在在途行（含「结果未知」但仍 dispatching 的行）即阻塞新领取。
+const CLAIM_DISPATCHING: &str = "SELECT 1 FROM outbox.outbox_messages \
+WHERE agent_id=$1 AND status='dispatching' LIMIT 1";
+
+// 单次扫描上限：严格 seq 队首 + 退避判断只需看队首若干条，历史积压不做全量加载。
+const CLAIM_SCAN_LIMIT: i64 = 64;
+
 const INSERT_MESSAGE: &str = "INSERT INTO outbox.outbox_messages \
 (agent_id, session_id, stable_id, target_channel, target_ref, correlation, payload, \
 max_attempts, next_attempt_at, created_at, updated_at) \
@@ -202,7 +209,7 @@ ON CONFLICT (agent_id, stable_id) DO NOTHING RETURNING seq";
 
 const CLAIM_CANDIDATES: &str = "SELECT seq, stable_id, status, attempts, next_attempt_at \
 FROM outbox.outbox_messages \
-WHERE agent_id=$1 AND status IN ('pending','dispatching') ORDER BY seq";
+WHERE agent_id=$1 AND status='pending' ORDER BY seq LIMIT $2";
 
 const DEAD_BY_SEQ: &str = "UPDATE outbox.outbox_messages SET status='dead', last_error=$2, updated_at=$3 \
 WHERE agent_id=$1 AND seq=$4 AND status='pending'";
@@ -250,9 +257,10 @@ WHERE agent_id=$1 AND seq=$2 AND status='dispatching' \
 AND lease_token=$5::uuid AND lease_expires_at > $4";
 
 // mark_unknown：outbox 保持 dispatching（保留租约，阻塞同一 Agent），只记录
-// last_error 与 attempts+1；「结果未知」由后续 ledger.maybe_sent upsert 承载。
+// last_error；attempts 只计实际发送失败，结果未知不消耗发送预算。「结果未知」由
+// 后续 ledger.maybe_sent upsert 承载。
 const MARK_UNKNOWN: &str = "UPDATE outbox.outbox_messages \
-SET last_error=$3, attempts=attempts+1, updated_at=$4 \
+SET last_error=$3, updated_at=$4 \
 WHERE agent_id=$1 AND seq=$2 AND status='dispatching' AND lease_token=$5::uuid";
 
 const SELECT_FOR_LEDGER: &str = "SELECT stable_id, outbox_id, attempts, provider_message_id \
@@ -268,7 +276,7 @@ lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL \
 WHERE agent_id=$1 AND seq=$2";
 
 const RESOLVE_NOT_SENT: &str = "UPDATE outbox.outbox_messages \
-SET status='pending', next_attempt_at=NULL, updated_at=$3, \
+SET status='pending', next_attempt_at=$3, updated_at=$3, \
 lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL \
 WHERE agent_id=$1 AND seq=$2";
 
@@ -412,6 +420,24 @@ fn validate_card_metadata(metadata: &Json, call_id: &str) -> Result<(), &'static
         return Err("im_card metadata invalid expires_at");
     }
     Ok(())
+}
+
+/// 审批卡过期判定：仅当 correlation 携带可解析的 `expires_at` 时才可能过期；
+/// 缺失或非法视为未过期（完整校验在 enqueue 已做），避免误杀正常消息。
+fn approval_card_expired(correlation: Option<&[u8]>, now: SystemTime) -> bool {
+    let Some(bytes) = correlation else {
+        return false;
+    };
+    let Ok(parsed) = Json::parse(bytes) else {
+        return false;
+    };
+    let Some(expires) = parsed.str_field("expires_at") else {
+        return false;
+    };
+    match parse_rfc3339(expires) {
+        Some(at) => at <= now,
+        None => false,
+    }
 }
 
 /// 从 payload 提取 delivery_metadata 成员；缺省时由目标派生最小字段。
@@ -584,19 +610,24 @@ where
         let mut dead_seqs = Vec::new();
         for action in sweep_actions(candidates, &self.params) {
             let SweepAction::Dead { seq, reason } = action;
-            tx.execute(Statement::new(
-                "outbox.mark_dead_by_seq",
-                DEAD_BY_SEQ,
-                vec![
-                    Value::text(agent_id),
-                    Value::text(reason),
-                    Value::timestamp(now),
-                    Value::BigInt(seq),
-                ],
-            ))
-            .await
-            .map_err(OutboxError::Storage)?;
-            dead_seqs.push(seq);
+            let affected = tx
+                .execute(Statement::new(
+                    "outbox.mark_dead_by_seq",
+                    DEAD_BY_SEQ,
+                    vec![
+                        Value::text(agent_id),
+                        Value::text(reason),
+                        Value::timestamp(now),
+                        Value::BigInt(seq),
+                    ],
+                ))
+                .await
+                .map_err(OutboxError::Storage)?;
+            // 只有真正置 dead 的行才让调用方重新扫描；0 行表示已被并发修改，
+            // 重扫会自然看到最新状态，避免用未生效的 seq 造成原地打转。
+            if affected == 1 {
+                dead_seqs.push(seq);
+            }
         }
         Ok(dead_seqs)
     }
@@ -743,55 +774,101 @@ where
         let now = self.clock.now();
         let expires = now + self.params.lease_ttl;
         let mut tx = self.db.begin().await.map_err(OutboxError::Storage)?;
-        let rows = tx
+        // 每 Agent 串行：存在任何在途行（含「结果未知」仍 dispatching 的行）即阻塞。
+        // 认领竞争用 Ok(None) 表达「本轮无事可做」，让调用方下一轮重试；不返回
+        // LeaseFenced（把良性竞争报成租约丢失会触发不必要的告警与重试逻辑）。
+        let in_flight = tx
             .query(Statement::new(
-                "outbox.claim_candidates",
-                CLAIM_CANDIDATES,
+                "outbox.claim_dispatching",
+                CLAIM_DISPATCHING,
                 vec![Value::text(agent_id)],
             ))
             .await
             .map_err(OutboxError::Storage)?;
-        let mut candidates: Vec<OutboxCandidate> = rows
-            .iter()
-            .map(candidate_from_row)
-            .collect::<Result<_, _>>()?;
-        let dead_seqs = self.sweep(&mut tx, agent_id, &candidates, now).await?;
-        // 丢弃已被清扫置 dead 的候选。
-        candidates.retain(|candidate| !dead_seqs.contains(&candidate.seq));
-
-        // 每 Agent 串行：one_dispatching 互斥 + 严格 seq 队首 + Agent 级队头阻塞。
-        let Some(seq) = select_next(&candidates, now, &self.params) else {
+        if !in_flight.is_empty() {
             commit_map(tx.commit().await)?;
             return Ok(None);
-        };
+        }
 
-        let lease_id = self.new_lease_id(now);
-        let leased = tx
-            .query(Statement::new(
-                "outbox.lease_message",
-                LEASE_MESSAGE,
-                vec![
-                    Value::text(agent_id),
-                    Value::text(&self.worker_id),
-                    Value::text(&lease_id),
-                    Value::timestamp(expires),
-                    Value::timestamp(now),
-                    Value::BigInt(seq),
-                ],
-            ))
-            .await
-            .map_err(OutboxError::Storage)?;
-        let Some(row) = leased.first() else {
-            let _ = tx.rollback().await;
-            return Err(OutboxError::LeaseFenced);
-        };
-        let (leased_seq, message) = message_from_lease_row(agent_id, row)?;
-        commit_map(tx.commit().await)?;
-        Ok(Some(Delivery {
-            message,
-            seq: leased_seq as u64,
-            lease_id,
-        }))
+        // 领取循环：清扫预算耗尽的队首、跳过过期审批卡，直到选出可发送的一条。
+        loop {
+            let rows = tx
+                .query(Statement::new(
+                    "outbox.claim_candidates",
+                    CLAIM_CANDIDATES,
+                    vec![Value::text(agent_id), Value::BigInt(CLAIM_SCAN_LIMIT)],
+                ))
+                .await
+                .map_err(OutboxError::Storage)?;
+            let candidates: Vec<OutboxCandidate> = rows
+                .iter()
+                .map(candidate_from_row)
+                .collect::<Result<_, _>>()?;
+            // 清扫置 dead 后重扫：队首与退避状态可能已变化。
+            if !self
+                .sweep(&mut tx, agent_id, &candidates, now)
+                .await?
+                .is_empty()
+            {
+                continue;
+            }
+            // 严格 seq 队首 + Agent 级队头阻塞；无候选即本轮结束（含全部在退避中）。
+            let Some(seq) = select_next(&candidates, now, &self.params) else {
+                commit_map(tx.commit().await)?;
+                return Ok(None);
+            };
+
+            let lease_id = self.new_lease_id(now);
+            let leased = tx
+                .query(Statement::new(
+                    "outbox.lease_message",
+                    LEASE_MESSAGE,
+                    vec![
+                        Value::text(agent_id),
+                        Value::text(&self.worker_id),
+                        Value::text(&lease_id),
+                        Value::timestamp(expires),
+                        Value::timestamp(now),
+                        Value::BigInt(seq),
+                    ],
+                ))
+                .await
+                .map_err(OutboxError::Storage)?;
+            let Some(row) = leased.first() else {
+                // 另一 worker 已先领取该行：本轮让出，下一轮由活跃方完成或被恢复。
+                let _ = tx.rollback().await;
+                return Ok(None);
+            };
+            if approval_card_expired(row.json(4), now) {
+                // 过期审批卡停止发送并保留原因（契约 approvals 一节）。
+                let affected = tx
+                    .execute(Statement::new(
+                        "outbox.mark_dead",
+                        MARK_DEAD,
+                        vec![
+                            Value::text(agent_id),
+                            Value::BigInt(seq),
+                            Value::text("approval_card_expired"),
+                            Value::timestamp(now),
+                            Value::text(&lease_id),
+                        ],
+                    ))
+                    .await
+                    .map_err(OutboxError::Storage)?;
+                if affected != 1 {
+                    let _ = tx.rollback().await;
+                    return Err(OutboxError::LeaseFenced);
+                }
+                continue;
+            }
+            let (leased_seq, message) = message_from_lease_row(agent_id, row)?;
+            commit_map(tx.commit().await)?;
+            return Ok(Some(Delivery {
+                message,
+                seq: leased_seq as u64,
+                lease_id,
+            }));
+        }
     }
 
     async fn mark_delivered(&self, delivery: &Delivery) -> Result<(), Self::Error> {
@@ -951,7 +1028,7 @@ where
         let now = self.clock.now();
         let mut tx = self.db.begin().await.map_err(OutboxError::Storage)?;
         let agent = &delivery.message.agent_id;
-        // outbox 保持 dispatching（保留租约，阻塞同一 Agent）；记录 last_error/attempts。
+        // outbox 保持 dispatching（保留租约，阻塞同一 Agent）；记录 last_error。
         let affected = tx
             .execute(Statement::new(
                 "outbox.mark_unknown",
