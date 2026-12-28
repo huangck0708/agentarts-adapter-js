@@ -1,7 +1,7 @@
 //! 运维入口（重放与列表）。
 //!
-//! B9/C1：本期不做租约过期回收——`recover_expired` 已删除。Agent 级单活由 claim 的
-//! 「存在 processing 行」检查保证；崩溃恢复本期不做（用户已确认 at-most-once 降级）。
+//! 租约到期后由 claim 回收 processing 行（新令牌、attempts 递增），无独立
+//! `recover_expired` 入口；Agent 级单活由「存在未过期 processing 行」检查保证。
 //! replay 仅允许 failed → pending（保留 attempts 计数，人工运维动作），按平台事件实例
 //! ID（identity event_id）定位；领取次数已耗尽（attempts >= max_attempts）时拒绝重放
 //! 并保持 failed，避免事件回到 pending 后永远无法再被领取。list_events 供运维按

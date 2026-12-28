@@ -42,7 +42,7 @@
 | 编号 | 本地实现与复验位置 | 真实接入仍需确认 |
 | --- | --- | --- |
 | R01 至 R04 | [回链预留](../src/correlation/store.rs)、[最终授权与回执备份](../src/dispatcher/service.rs)、[人工补证](../src/dispatcher/review.rs)、[排空](../src/dispatcher/runtime.rs)。组合故障见[回归用例](../tests/flows/regressions.rs) | 跨沙箱可见性、强杀与失租后的渠道核对。最终授权完成后发生的撤销仍须在审批答复提交时拦截 |
-| R05、R06 | [事务与原目标复核](../src/mock/queues/transaction.rs)、[结算接口](../src/async_delivery/worker/mod.rs)。验证实例错配拒绝、输出换目标回滚、Sender 和审批续办的定时来源 | 不同实现共享同一事务实例，数据库回滚和提交结果未知时的恢复 |
+| R05、R06 | [队列替身与原目标复核](../src/mock/queues/transaction.rs)、[结算接口](../src/async_delivery/worker/mod.rs)。验证实例错配拒绝、输出换目标拒绝、Sender 和审批续办的定时来源 | 同一存储通道上的顺序写入，写入失败与响应未知时的恢复 |
 | R07 至 R09 | [反馈领取](../src/mock/queues/recovery.rs)、[目标保序](../src/dispatcher/ordering.rs)、[执行替身](../src/mock/worker.rs)。验证机器人移除、跨页补报、后序在途消息和终止失败释放执行位 | 管理方幂等收取、真实租约接管、目标内保序和跨目标并发 |
 | R10 至 R12 | [入站校验和审计](../src/api_handler/ingest.rs)、[分事件指标](../src/metrics.rs)、[接口适配](../src/async_delivery/team.rs)。验证保留字段、可信来源域与启动限制 | Gateway、Timer 的 ID 唯一域，日志与指标平台接入，团队实现与可靠链路的完整装配 |
 

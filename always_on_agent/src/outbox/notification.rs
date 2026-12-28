@@ -40,7 +40,7 @@ pub trait CheckedNotificationWriter {
 
 // 兼容假设（O5，待决）：会话归属由 (agent, session) 在 inbox_events 的存在性表示。
 // session_catalog 已移除、session_log 无会话生命周期状态查询缝，故**无法检测已关闭会话**，
-// 本期只校验归属、不新增关闭检测。待补会话状态缝后关闭此待决（owner：王军/架构师）。
+// 本期只校验归属、不新增关闭检测。待补会话状态缝后关闭此待决（owner：架构组）。
 const SESSION_EXISTS: &str =
     "SELECT 1 FROM inbox.inbox_events WHERE agent_id=$1 AND session_id=$2 LIMIT 1";
 

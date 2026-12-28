@@ -154,7 +154,7 @@ impl TryFrom<Notification> for Message {
 
 pub trait OutboxWriter: crate::delivery::InstanceBound {
     type Tx: Transaction;
-    /// 卡片的挂起记录和策略、出站消息、Inbox 完成都在 Worker 的同一事务内提交。
+    /// 卡片的挂起记录和策略、出站消息、Inbox 完成由 Worker 依次写入（无数据库事务）。
     fn enqueue(
         &self,
         tx: &mut Self::Tx,

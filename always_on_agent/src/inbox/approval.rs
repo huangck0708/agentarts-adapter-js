@@ -1,8 +1,9 @@
 //! approval_reply 载荷解析。
 //!
 //! 约定：approval_reply 载荷 JSON 对象必须携带与事件类型一致的 `call_id`，
-//! 以及 `decision` 和 `operator_id`；可选 `expires_at`（RFC 3339，授权有效期）。
-//! 这些字段使事件可从数据库完整重建，并支持「每个待决调用一个有效决策」的同事务写入。
+//! 以及 `decision` 和操作人（`operator_id`，兼容仓内样例的 `actor_id`）；
+//! 可选 `expires_at`（RFC 3339，授权有效期，入队时判定过期）。
+//! 这些字段使事件可从数据库完整重建，并支持「每个待决调用一个有效决策」的唯一约束写入。
 
 use super::json::Json;
 use crate::lakebase::time::parse_rfc3339;
@@ -32,8 +33,10 @@ pub fn parse_approval(payload: &Json, call_id: &str) -> Result<ApprovalDecision,
         .filter(|value| !value.is_empty())
         .ok_or("approval payload missing decision")?
         .to_owned();
+    // 兼容仓内审批样例：操作人字段 operator_id 缺省时回退取 actor_id。
     let operator_id = payload
         .str_field("operator_id")
+        .or_else(|| payload.str_field("actor_id"))
         .filter(|value| !value.is_empty())
         .ok_or("approval payload missing operator_id")?
         .to_owned();

@@ -9,7 +9,7 @@
 //! [`DataApiClient`]（同步 `execute_sql`，原始 DDL 不经具名 Statement/列类型注册表），
 //! 测试用内存替身验证版本序、幂等重跑、校验和不可变与失败即停。
 //!
-//! Data API 限制（待决，owner 王军/架构师）：`pg_advisory_lock` 是会话级锁，而 Data API
+//! Data API 限制（待决，owner 架构组）：`pg_advisory_lock` 是会话级锁，而 Data API
 //! 每次 `execute_sql` 可能落在不同后端会话，故启动锁在 Data API 通道下退化为「尽力而为」；
 //! 跨语句原子性同样不可得，建表脚本须用 `IF NOT EXISTS` 保证幂等可重入。PG 直连通道下
 //! 启动锁与一文件一事务语义完整。

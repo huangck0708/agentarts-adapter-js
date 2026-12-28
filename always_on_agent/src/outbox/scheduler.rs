@@ -10,17 +10,16 @@
 //!   后续 outbox_id 不得插队。同会话有序自然成立。
 //! - 清扫：预算耗尽的 pending -> dead(retry_budget_exhausted)。
 //!
-//! 本期不承载紧急插队与依赖；原 ordering_key/priority/depends_on_message_id 叠加层
-//! 与按目标公平轮询已移除。选取默认「严格 outbox_id 队首」。
+//! 本期不承载紧急插队与依赖：无 priority / depends_on_message_id 叠加层，按目标公平
+//! 轮询也未实现；领取严格按 outbox_id 队首。
 
 use std::time::{Duration, SystemTime};
 
 /// Outbox 运行参数（默认值）。
 #[derive(Debug, Clone)]
 pub struct OutboxParams {
-    /// 投递租约时长：仅用于填充 dispatching 行的 lease_expires_at 列以满足 CHECK
-    /// （架构师 DDL 要求 dispatching 时该列非空）。B9/C1：本期无过期/续租/回收语义，
-    /// 该值不参与任何围栏判定。
+    /// 投递租约时长：写入 dispatching 行的 lease_expires_at（同时满足 CHECK），
+    /// renew 以该时长延长；过期后旧句柄不能续租/结算，且不自动回收。
     pub lease_ttl: Duration,
     /// 每条消息最大外部发送次数（attempt_count 只计外部发送）。
     pub max_sends: u32,

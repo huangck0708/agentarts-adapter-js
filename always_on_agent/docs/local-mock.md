@@ -99,7 +99,7 @@ cargo run --locked --bin dispatcher -- --reconcile MESSAGE_ID
 | --- | --- |
 | Gateway / Timer | [Authenticator](../src/api_handler/http.rs) 绑定原始请求与可信调用方、用户、会话及渠道。真实协议替换 [MockPlatform](../src/mock/peers.rs)。Handler 保留 [事件与响应契约](contracts/event.md) |
 | Inbox | [InboxWriter](../src/async_delivery/inbox.rs) 提供 `lookup` 和 `enqueue`。相同来源先查受理记录，新事件再反查和提交。审批同时检查挂起状态、有效期、策略版本和唯一决定 |
-| Worker / Sender | [Mock Worker](../src/mock/worker.rs) 通过 `WorkerDependencies` 装配真实接口。`OutboxWriter` 在同一事务写 `WorkerOutput`，`NotificationWriter` 只接收 `Notification`。共享[业务判重规则](contracts/inbox-outbox.md) |
+| Worker / Sender | [Mock Worker](../src/mock/worker.rs) 通过 `WorkerDependencies` 装配真实接口。`OutboxWriter` 依次写 `WorkerOutput`（先出站，后完成输入），`NotificationWriter` 只接收 `Notification`。共享[业务判重规则](contracts/inbox-outbox.md) |
 | Outbox | [OutboxConsumer](../src/async_delivery/outbox/mod.rs) 统一领取、续租、完成、退避、暂停、死信和定向核对。领取时在同一原子操作中执行[目标顺序规则](../src/dispatcher/ordering.rs)并分配递增代次 |
 | Agent Bucket / LakeBase | [Bucket](../src/bucket.rs) 需要按键读取、原子首次创建和版本条件写。[Bindings](../src/correlation/store.rs) 保存精确锚点及线程候选，[LedgerStore](../src/dispatcher/ledger.rs) 实现统一的 `Ledger` 接口。存储按代次、租约和版本校验每次更新 |
 | 渠道与权限 | [RouteCheck 和 Channel](../src/dispatcher/service.rs) 分别负责发送前权限检查和渠道投递、核对。二进制默认使用 MockColink。[HTTP 连接器](../src/dispatcher/colink.rs) 在本地测试服务上验证，路径 `POST /messages`、`POST /cards` 和 `GET /deliveries` 暂定。鉴权由出口负责，受控产物引用由可信服务解析 |

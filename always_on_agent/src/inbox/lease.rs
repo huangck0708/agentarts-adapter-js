@@ -8,8 +8,8 @@
 //! 事件），不再把后续独立事件补进合并组同一批，避免整批 `event_id = ANY` 围栏把独立
 //! 事件误绑合并组租约。独立事件在后续 claim 中各自成批领取/结算。
 //!
-//! B9/C1：本期不做租约过期/续租/回收，故无 lease_ttl / renew_interval /
-//! recovery_interval 参数；单活靠「存在 processing 行」判定，围栏靠 lease_token 匹配。
+//! 租约到期后 processing 行可被回收重领（新令牌、attempts 递增），renew 延长租约；
+//! 单活靠「存在未过期 processing 行」判定，围栏靠 lease_token + 到期时刻双重校验。
 
 /// Inbox 运行参数（默认值）。
 #[derive(Debug, Clone)]

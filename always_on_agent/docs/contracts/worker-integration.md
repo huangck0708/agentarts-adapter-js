@@ -26,20 +26,20 @@ Worker 解析可信身份与目标，将必要字段作为宿主上下文传给 
 | Worker / `Silent` | 只结算 Inbox | 无需回复，也不产生空文本 |
 | Sender / `send` | 执行中主动通知，经服务端校验后调用 `NotificationWriter` | 自有的稳定消息 ID，每条通知独立发送，不能再次发送同一最终结果或审批卡 |
 
-一次输出一个 `message_id`，例如由持久化运行标识、输出种类和稳定输出序号组成。重放同一条必须复用，新增输出不得与前一条共用。审批卡重试保持相同 `call_id` 与回调关联。[`RunOutcome::Question`](../../src/async_delivery/worker/invocations.rs) 携带会话、调用、问题及可信 `ApprovalPolicy`，包含 `policy_version`、授权人和截止时间。Worker 在同一事务中通过 `WorkerContent::Approval` 提交调用与策略，Outbox 写入同时登记挂起状态。审批策略更新必须递增版本。审批人和有效期不得从模型输出自由解析。
+一次输出一个 `message_id`，例如由持久化运行标识、输出种类和稳定输出序号组成。重放同一条必须复用，新增输出不得与前一条共用。审批卡重试保持相同 `call_id` 与回调关联。[`RunOutcome::Question`](../../src/async_delivery/worker/invocations.rs) 携带会话、调用、问题及可信 `ApprovalPolicy`，包含 `policy_version`、授权人和截止时间。Worker 通过 `WorkerContent::Approval` 写入调用与策略，再写入 Outbox 并在同一条记录上登记挂起状态；两处写入不共享事务，靠稳定 ID 与唯一约束收敛。审批策略更新必须递增版本。审批人和有效期不得从模型输出自由解析。
 
 定时提醒和审批卡可由写入方显式标为紧急，同时声明前置依赖或明确独立。只有 [领取规则](inbox-outbox.md) 允许时才可越过退避中的普通消息。紧急标识不能由外部用户随意设置。
 
 ## 结算及恢复
 
-[WorkerDependencies](../../src/async_delivery/worker/mod.rs) 要求数据库、收件与发件组件关联同一事务类型。领取的 `Claim.source_keys` 和 `events` 逐项对应，重领不变。可信执行侧为每次定时到期分配并持久化 `Claim.execution_session_id`，重领仅更换 `lease_id`。定时事件本身不携带执行会话。参见[本地结算](../../src/mock/worker.rs)与[事务替身](../../src/mock/queues/transaction.rs)。模拟器每次只处理一条事件，合并和真实执行留给 Worker。
+[WorkerDependencies](../../src/async_delivery/worker/mod.rs) 要求数据库、收件与发件组件关联同一存储通道类型；类型相同不提供事务保证。领取的 `Claim.source_keys` 和 `events` 逐项对应，重领不变。可信执行侧为每次定时到期分配并持久化 `Claim.execution_session_id`，重领仅更换 `lease_id`。定时事件本身不携带执行会话。参见[本地结算](../../src/mock/worker.rs)与[队列替身](../../src/mock/queues/transaction.rs)。模拟器每次只处理一条事件，合并和真实执行留给 Worker。
 
-Worker 使用同一事务实例验证领取租约、幂等写出本轮异步结果、完成本轮所有输入。任一步失败回滚，重领依据持久化终态和输出 ID 判重。Sender 的过程通知可先于事务完成。宿主传递当前 `Claim.lease_id`、对应的 `source_key` 和执行会话，模型不可指定这些字段。旧租约只能幂等重放已经写入的相同通知。审批挂起上下文需要先持久化可恢复的调用，最终回调到达时再恢复，等待用户期间不占 Worker 执行位。
+Worker 先验证领取租约，再幂等写出本轮异步结果，最后完成本轮所有输入。Data API 上这是三条独立语句，任一步失败不回滚已生效写入，重领依据持久化终态和输出 ID 判重。Sender 的过程通知可在完成前发出。宿主传递当前 `Claim.lease_id`、对应的 `source_key` 和执行会话，模型不可指定这些字段。旧租约只能幂等重放已经写入的相同通知。审批挂起上下文需要先持久化可恢复的调用，最终回调到达时再恢复，等待用户期间不占 Worker 执行位。
 
-`settle` 在实例校验通过后按事务结果释放执行位。开始事务、写入、完成输入或提交过程出现明确未提交的临时故障时，调用 `InboxConsumer::fail` 记录 10 秒后的 `RetryAt`，其他事件可以先执行。非法输出、业务冲突及不完整事务记录终止原因。未请求提交时，回滚失败单独告警并保留原始错误分类。失租不回写，提交结果未知必须返回 `CommitUnknown` 并核对持久化状态，不能当作普通存储故障重试。若失败标记本身无法写入，仍需依靠队列的失租回收能力。
+`settle` 在实例校验通过后按写入结果释放执行位。写入前出现明确未生效的临时故障时，调用 `InboxConsumer::fail` 记录 10 秒后的 `RetryAt`，其他事件可以先执行。非法输出、业务冲突及不完整结算记录终止原因。失租不回写，写入响应未知必须返回 `CommitUnknown` 并核对持久化状态，不能当作普通存储故障重试。若失败标记本身无法写入，仍需依靠租约过期回收能力。
 
 Sender 及插件由 DSH 集成模块负责。跨进程通知入口需对齐鉴权、上下文绑定、稳定 ID、受理回执及重投规则。当前 Rust `NotificationWriter` 是服务内部接口，本设计未给 API Handler 新增一条公开的 Sender 路由。
 
 ## 已合入版本的交接
 
-[详细复验条件](../team-integration.md)单独维护。可靠执行契约的 `InvokeAgent::invoke` 接收完整 Claim，以稳定来源键区分不同注册域的同号任务。执行服务负责新会话分配，审批恢复保留原始调用关联。结算路径通过 `WorkerDependencies::settle` 提交，数据库、收件和发件可以是不同类型，必须绑定同一实例并共用同一事务。当前 #60 的单事件调用保持原接口，暂不用于可靠交付。
+[详细复验条件](../team-integration.md)单独维护。可靠执行契约的 `InvokeAgent::invoke` 接收完整 Claim，以稳定来源键区分不同注册域的同号任务。执行服务负责新会话分配，审批恢复保留原始调用关联。结算路径通过 `WorkerDependencies::settle` 执行，数据库、收件和发件可以是不同类型，必须绑定同一实例与同一存储通道；顺序为先入队输出、再完成输入，不提供跨语句原子性。当前 #60 的单事件调用保持原接口，暂不用于可靠交付。

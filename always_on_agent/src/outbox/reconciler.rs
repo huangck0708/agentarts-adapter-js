@@ -176,8 +176,8 @@ where
     /// 连续对账直到无事可做、查询失败或达到单轮上限。
     ///
     /// 返回本轮处理过的动作（不含 Idle）；`Deferred` 表示远端仍不可用，宿主应稍后重试。
-    /// B9/C1：本期不做租约过期回收（recover_expired 已删除）；结果未知仅由投递方
-    /// 显式 mark_unknown 改道 ledger.maybe_sent 后进入对账队列。
+    /// 租约过期不自动回收（过期句柄不能再结算）；结果未知仅由投递方显式
+    /// mark_unknown 改道 ledger.maybe_sent 后进入对账队列。
     pub async fn maintain_once<R>(
         &self,
         ledger: &R,

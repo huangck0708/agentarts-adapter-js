@@ -16,7 +16,7 @@
   建表/建 schema 用 `IF NOT EXISTS` 保证可重入。
 - **启动锁**：执行前取 `pg_advisory_lock`（固定键）串行化并发启动，结束后释放。
   注意 advisory lock 是会话级锁，Data API 每次 `execute_sql` 可能落在不同后端会话，
-  故该通道下启动锁退化为尽力而为（待决，owner 王军/架构师）；PG 直连通道语义完整。
+  故该通道下启动锁退化为尽力而为（待决，owner 架构组）；PG 直连通道语义完整。
 - **失败即停**：任一语句失败立即返回错误，不记录该版本，后续版本不再执行。
 
 ## 当前脚本（架构师 `lakebase_inbox_outbox.sql` 严格基线）
@@ -27,6 +27,6 @@
 | `20261218092000_outbox_create_messages.sql` | `outbox.outbox_messages`：`outbox_id` IDENTITY 主键、`correlation` jsonb 承载 message_id/kind/receipt_ref、无 stable_id/tenant_id/唯一键/索引 |
 | `20261218092500_ledger_create.sql` | `outbox.ledger`：`ledger_id` uuid 主键、`outbox_id` bigint 关联消息（架构师原 uuid 矛盾已按 bigint 修正并反馈）、`stable_id` 保留唯一去重 |
 
-> 迁移脚本由王军负责提交入库；执行器与脚本内容在本期按已确认决策原地重写，
+> 迁移脚本由架构组负责提交入库；执行器与脚本内容在本期按已确认决策原地重写，
 > 尚未在持久/测试库执行。身份主键替代 seq、幂等/单活降级为应用层 SELECT-then-INSERT
 > 与条件 UPDATE 围栏、租约删除过期语义等决策详见详细设计与 `column_types.rs` 注册表。
