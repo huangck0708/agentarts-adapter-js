@@ -9,10 +9,10 @@
 //! - 领取（O1）：每 Agent 串行——单语句条件 UPDATE 内嵌 `NOT EXISTS dispatching` 子查询
 //!   原子保证单活（架构师 DDL 无 one_dispatching_per_agent 索引）+ 严格 outbox_id 队首 +
 //!   Agent 级队头阻塞（scheduler 纯函数）；领取原子性契约移交 Dispatcher（B11）。
-//!   租约 = lease_owner(worker) + lease_token(uuid) + lease_expires_at（仅满足 dispatching
-//!   CHECK，B9 无过期语义）。
-//! - 结算：三态 done / pending(退避) / dead；条件 UPDATE 按 outbox_id + lease_token 围栏
-//!   （**无 lease_expires_at 过期条件**，B9）。「已发送但结果未知」改道 ledger.maybe_sent：
+//!   租约 = lease_owner(worker) + lease_token(uuid) + lease_expires_at；续租与结算均要求
+//!   租约未过期。
+//! - 结算：三态 done / pending(退避) / dead；条件 UPDATE 按 outbox_id + lease_token +
+//!   lease_expires_at 未过期围栏。「已发送但结果未知」改道 ledger.maybe_sent：
 //!   outbox 行保持 dispatching（阻塞同一 Agent），核对结论经
 //!   [`OutboxConsumerExt::resolve_unknown`] 同时写入 ledger 与 outbox。
 //!
@@ -124,7 +124,7 @@ pub enum UnknownResolution {
 ///
 /// 兼容假设：outbox 无 unknown 状态；「结果未知」由 ledger.maybe_sent 承载；
 /// mark_unknown 保持 outbox dispatching（阻塞该 Agent），claim_unknown/resolve_unknown
-/// 与 ledger 核对并据此结算 outbox。B9：renew 不再续租，仅校验归属。
+/// 与 ledger 核对并据此结算 outbox。renew 按令牌延长租约。
 pub trait OutboxConsumerExt {
     type Error;
 
@@ -224,7 +224,7 @@ const DEAD_BY_OUTBOX_ID: &str = "UPDATE outbox.outbox_messages SET status='dead'
 WHERE agent_id=$1 AND outbox_id=$4 AND status='pending'";
 
 // O1 单语句原子领取：内嵌 NOT EXISTS dispatching 子查询保证每 Agent 单活（无唯一索引）。
-// lease_expires_at 仍写 now+lease_ttl 仅满足 dispatching CHECK（B9 无过期语义）。
+// lease_expires_at 写 now+lease_ttl；续租与结算均校验其未过期。
 // RETURNING 列序：outbox_id,session_id,target_channel,correlation,payload。
 const LEASE_MESSAGE: &str = "UPDATE outbox.outbox_messages \
 SET status='dispatching', lease_owner=$2, lease_token=$3::uuid, lease_expires_at=$4, updated_at=$5 \
@@ -235,13 +235,15 @@ RETURNING outbox_id, session_id, target_channel, correlation, payload";
 const MARK_DELIVERED: &str = "UPDATE outbox.outbox_messages \
 SET status='done', dispatched_at=$3, updated_at=$3, \
 lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL \
-WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$4::uuid";
+WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$4::uuid \
+AND lease_expires_at > $3";
 
 const MARK_DELIVERED_RECEIPT: &str = "UPDATE outbox.outbox_messages \
 SET status='done', dispatched_at=$3, updated_at=$3, provider_message_id=$5, \
 correlation = correlation || $6::jsonb, \
 lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL \
-WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$4::uuid";
+WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$4::uuid \
+AND lease_expires_at > $3";
 
 const SELECT_ATTEMPT: &str = "SELECT attempts FROM outbox.outbox_messages \
 WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$3::uuid";
@@ -249,23 +251,36 @@ WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$3::
 const RETRY_PENDING: &str = "UPDATE outbox.outbox_messages \
 SET status='pending', attempts=attempts+1, next_attempt_at=$3, last_error=$4, \
 lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=$5 \
-WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$6::uuid";
+WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$6::uuid \
+AND lease_expires_at > $5";
 
 const DEAD_FROM_DISPATCHING: &str = "UPDATE outbox.outbox_messages \
 SET status='dead', last_error=$3, attempts=attempts+1, \
 lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=$4 \
-WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$5::uuid";
+WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$5::uuid \
+AND lease_expires_at > $4";
 
 const MARK_DEAD: &str = "UPDATE outbox.outbox_messages SET status='dead', last_error=$3, updated_at=$4, \
 lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL \
 WHERE agent_id=$1 AND outbox_id=$2 \
-AND ((status='dispatching' AND lease_token=$5::uuid) OR status='pending')";
+AND status='dispatching' AND lease_token=$5::uuid AND lease_expires_at > $4";
+
+// 扩展层投递上下文访问器（#13）：按 outbox_id 取回 correlation（含 delivery_metadata 路由）。
+const SELECT_CORRELATION: &str = "SELECT correlation FROM outbox.outbox_messages \
+WHERE agent_id=$1 AND outbox_id=$2";
 
 // mark_unknown：outbox 保持 dispatching（保留租约，阻塞同一 Agent），只记录 last_error；
 // attempts 只计实际发送失败，结果未知不消耗发送预算。「结果未知」由 ledger.maybe_sent 承载。
 const MARK_UNKNOWN: &str = "UPDATE outbox.outbox_messages \
 SET last_error=$3, updated_at=$4 \
-WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$5::uuid";
+WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$5::uuid \
+AND lease_expires_at > $4";
+
+/// 续租：按当前令牌延长租约；过期或令牌不符时影响 0 行，调用方停止发送。
+const EXTEND_LEASE: &str = "UPDATE outbox.outbox_messages \
+SET lease_expires_at=$4, updated_at=$5 \
+WHERE agent_id=$1 AND outbox_id=$2 AND status='dispatching' AND lease_token=$3::uuid \
+AND lease_expires_at > $5";
 
 // 列序：attempts,provider_message_id（ledger 关联键 outbox_id 由 delivery.seq 派生）。
 const SELECT_FOR_LEDGER: &str = "SELECT attempts, provider_message_id \
@@ -324,7 +339,7 @@ const LEDGER_EXISTS_MAYBE_SENT: &str = "SELECT 1 FROM outbox.ledger \
 WHERE agent_id=$1 AND effect_type='outbox_delivery' AND outbox_id=$2 \
 AND status='maybe_sent' LIMIT 1";
 
-// 列序：ledger_id,outbox_id。B9：只领未持租约（lease_token IS NULL）的 maybe_sent 行，无过期条件。
+// 列序：ledger_id,outbox_id。核对只领取未持租约（lease_token IS NULL）的 maybe_sent 行。
 const LEDGER_CLAIM_CANDIDATES: &str = "SELECT ledger_id, outbox_id FROM outbox.ledger \
 WHERE agent_id=$1 AND effect_type='outbox_delivery' AND status='maybe_sent' \
 AND lease_token IS NULL ORDER BY created_at LIMIT 1";
@@ -659,6 +674,52 @@ where
         Ok(dead_ids)
     }
 
+    /// 已移交核对（ledger.maybe_sent）的投递须先经 resolve_unknown；普通结算/重试/续租拒绝。
+    async fn assert_not_maybe_sent(
+        &self,
+        tx: &mut Db::Tx,
+        agent_id: &str,
+        outbox_id: i64,
+    ) -> Result<(), OutboxError<Db::Error>> {
+        let rows = tx
+            .query(Statement::new(
+                "ledger.exists_maybe_sent",
+                LEDGER_EXISTS_MAYBE_SENT,
+                vec![Value::text(agent_id), Value::BigInt(outbox_id)],
+            ))
+            .await
+            .map_err(OutboxError::Storage)?;
+        if !rows.is_empty() {
+            return Err(OutboxError::InvalidState);
+        }
+        Ok(())
+    }
+
+    /// 扩展层投递上下文访问器（#13）：按 outbox_id 取回持久化的 correlation，其中含
+    /// delivery_metadata（渠道/机器人/会话）与目标字段，供连接器确定接收方。冻结的
+    /// Target/Delivery 不携带这些路由字段，故由本访问器在扩展层补齐，不要求业务正文重复路由。
+    pub async fn delivery_context(
+        &self,
+        agent_id: &str,
+        outbox_id: i64,
+    ) -> Result<Json, OutboxError<Db::Error>> {
+        let mut tx = self.db.begin().await.map_err(OutboxError::Storage)?;
+        let rows = tx
+            .query(Statement::new(
+                "outbox.select_correlation",
+                SELECT_CORRELATION,
+                vec![Value::text(agent_id), Value::BigInt(outbox_id)],
+            ))
+            .await
+            .map_err(OutboxError::Storage)?;
+        commit_map(tx.commit().await)?;
+        let row = rows.first().ok_or(OutboxError::NotFound)?;
+        let bytes = row
+            .json(0)
+            .ok_or(OutboxError::InvalidMessage("corrupt correlation"))?;
+        Json::parse(bytes).map_err(|_| OutboxError::InvalidMessage("corrupt correlation"))
+    }
+
     /// Upsert ledger.maybe_sent（结果未知账本；清除 ledger 租约）。stable_id=outbox_id 字符串。
     async fn ledger_mark_maybe_sent(
         &self,
@@ -791,7 +852,7 @@ where
 
     async fn claim_next(&self, agent_id: &str) -> Result<Option<Delivery>, Self::Error> {
         let now = self.clock.now();
-        // lease_expires_at 仅满足 dispatching CHECK（B9 无过期语义）。
+        // 领取时写入租约到期时间。
         let expires = now + self.params.lease_ttl;
         let scan_limit = i64::try_from(self.params.claim_scan_limit).unwrap_or(i64::MAX);
         let mut tx = self.db.begin().await.map_err(OutboxError::Storage)?;
@@ -882,6 +943,9 @@ where
     async fn mark_delivered(&self, delivery: &Delivery) -> Result<(), Self::Error> {
         let now = self.clock.now();
         let mut tx = self.db.begin().await.map_err(OutboxError::Storage)?;
+        // 已移交核对的投递不得普通完成，须经 resolve_unknown 决定。
+        self.assert_not_maybe_sent(&mut tx, &delivery.message.agent_id, delivery.seq as i64)
+            .await?;
         let affected = tx
             .execute(Statement::new(
                 "outbox.mark_delivered",
@@ -905,6 +969,9 @@ where
     async fn retry(&self, delivery: &Delivery, retry_at: SystemTime) -> Result<(), Self::Error> {
         let now = self.clock.now();
         let mut tx = self.db.begin().await.map_err(OutboxError::Storage)?;
+        // 结果未知（maybe_sent）须先核对，不得用原投递租约直接重试触发重复发送。
+        self.assert_not_maybe_sent(&mut tx, &delivery.message.agent_id, delivery.seq as i64)
+            .await?;
         let attempts = tx
             .query(Statement::new(
                 "outbox.select_attempt",
@@ -963,21 +1030,8 @@ where
         let now = self.clock.now();
         let mut tx = self.db.begin().await.map_err(OutboxError::Storage)?;
         // 结果未知（ledger.maybe_sent）须先经 resolve_unknown 核对；不得直接置 dead。
-        let pending_reconcile = tx
-            .query(Statement::new(
-                "ledger.exists_maybe_sent",
-                LEDGER_EXISTS_MAYBE_SENT,
-                vec![
-                    Value::text(&delivery.message.agent_id),
-                    Value::BigInt(delivery.seq as i64),
-                ],
-            ))
-            .await
-            .map_err(OutboxError::Storage)?;
-        if !pending_reconcile.is_empty() {
-            let _ = tx.rollback().await;
-            return Err(OutboxError::InvalidState);
-        }
+        self.assert_not_maybe_sent(&mut tx, &delivery.message.agent_id, delivery.seq as i64)
+            .await?;
         let affected = tx
             .execute(Statement::new(
                 "outbox.mark_dead",
@@ -1008,28 +1062,31 @@ where
     type Error = OutboxError<Db::Error>;
 
     async fn renew(&self, delivery: &Delivery) -> Result<(), Self::Error> {
-        // B9/C1：本期不续租（无 lease_expires_at 写入）。冻结签名保留，仅校验归属：
-        // 存在匹配 (outbox_id, dispatching, lease_token) 的行即归属有效，否则 LeaseFenced。
         let mut tx = self.db.begin().await.map_err(OutboxError::Storage)?;
-        let rows = tx
-            .query(Statement::new(
-                "outbox.select_attempt",
-                SELECT_ATTEMPT,
+        // 已移交核对的投递不得续租，须经 resolve_unknown 决定。
+        self.assert_not_maybe_sent(&mut tx, &delivery.message.agent_id, delivery.seq as i64)
+            .await?;
+        let now = self.clock.now();
+        let expires = now.checked_add(self.params.lease_ttl).unwrap_or(now);
+        let affected = tx
+            .execute(Statement::new(
+                "outbox.extend_lease",
+                EXTEND_LEASE,
                 vec![
                     Value::text(&delivery.message.agent_id),
                     Value::BigInt(delivery.seq as i64),
                     Value::text(&delivery.lease_id),
+                    Value::timestamp(expires),
+                    Value::timestamp(now),
                 ],
             ))
             .await
             .map_err(OutboxError::Storage)?;
-        let owned = !rows.is_empty();
         commit_map(tx.commit().await)?;
-        if owned {
-            Ok(())
-        } else {
-            Err(OutboxError::LeaseFenced)
+        if affected != 1 {
+            return Err(OutboxError::LeaseFenced);
         }
+        Ok(())
     }
 
     async fn mark_unknown(&self, delivery: &Delivery, reason: &str) -> Result<(), Self::Error> {
@@ -1069,7 +1126,7 @@ where
         let now = self.clock.now();
         let expires = now + self.params.lease_ttl;
         let mut tx = self.db.begin().await.map_err(OutboxError::Storage)?;
-        // 核对对象是 ledger.maybe_sent（outbox 无 unknown 状态）；只领未持租约的行（B9）。
+        // 核对对象是 ledger.maybe_sent（outbox 无 unknown 状态）；只领未持租约的行。
         let rows = tx
             .query(Statement::new(
                 "ledger.claim_candidates",

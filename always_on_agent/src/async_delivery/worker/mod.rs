@@ -14,10 +14,12 @@ use crate::session_log::SessionReader;
 use invocations::InvokeAgent;
 use std::time::{Duration, SystemTime};
 
-/// 收发件接口共用同一事务类型。结算时应传入同一个事务实例。
+/// 收发件接口使用同一存储通道类型；结算按「先入队输出，再完成输入」顺序执行。
+/// 共享提交点仅在该通道支持多语句事务时成立；Data API 通道的 begin/commit 是空操作，
+/// 两次写入是独立语句，靠幂等入队、租约围栏与 `settlement()` 核对收敛。
 pub struct WorkerDependencies<Db, I, O, S, A>
 where
-    Db: AtomicSettlement,
+    Db: SettlementWrites,
     I: InboxConsumer<Tx = Db::Tx>,
     O: OutboxWriter<Tx = Db::Tx>,
     S: SessionReader,
@@ -30,12 +32,12 @@ where
     pub agent: A,
 }
 
-/// 事务提交也可能发现并发写冲突，调用方须区分业务冲突、失租和存储故障。
+/// 写入响应也可能在并发冲突或网络故障下丢失，调用方须区分业务冲突、失租和存储故障。
 #[derive(Debug, thiserror::Error)]
 pub enum SettlementError {
     #[error("incomplete_transaction")]
     Invalid,
-    /// 提交可能已经生效（包括提交响应丢失），此时不得返回 Store。
+    /// 写入可能已经生效（包括响应丢失），此时不得返回 Store。
     #[error("commit_unknown")]
     CommitUnknown,
     #[error("stale_claim")]
@@ -46,12 +48,13 @@ pub enum SettlementError {
     Store(#[from] StoreError),
 }
 
-/// 仅有同一 Tx 类型不足以证明支持事务。实现必须能在同一提交点校验租约、发布输出并完成输入。
-pub trait AtomicSettlement: LakeBase<Error = SettlementError> + InstanceBound {}
+/// 结算写入通道。实现只需提供同一 LakeBase 通道的读写会话；trait 本身不保证共享
+/// 提交点，调用方不得据此推断跨语句原子性（Data API 每条语句自动提交）。
+pub trait SettlementWrites: LakeBase<Error = SettlementError> + InstanceBound {}
 
 impl<Db, I, O, S, A> WorkerDependencies<Db, I, O, S, A>
 where
-    Db: AtomicSettlement,
+    Db: SettlementWrites,
     I: InboxConsumer<Tx = Db::Tx>,
     I::Error: Into<SettlementError>,
     O: OutboxWriter<Tx = Db::Tx>,

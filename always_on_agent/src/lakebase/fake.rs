@@ -10,8 +10,8 @@
 //! 主键（无 seq/序列/唯一键/索引）；来源 event_id 与 content_hash 存于 extra_metadata；
 //! outbox 无 stable_id（C2 不去重）、无 tenant_id、无 unknown 状态；message_id/kind/
 //! receipt_ref 存于 correlation；「结果未知」改道 ledger.maybe_sent（stable_id=outbox_id
-//! 字符串、outbox_id bigint）。B9/C1：无租约过期/续租/回收语义——单活靠「存在 processing
-//! 行」（inbox）/「NOT EXISTS dispatching」（outbox 领取语句内嵌）；lease_expires_at 仅填列。
+//! 字符串、outbox_id bigint）。租约语义：inbox 按未过期的 processing 行判单活并在领取前
+//! 回收过期行；outbox 领取以内嵌 `NOT EXISTS dispatching` 判单活，结算与续租校验未过期。
 
 use super::{LakeBase, Row, SqlTransaction, Statement, Transaction, Value};
 use crate::inbox::json::Json;
@@ -54,7 +54,7 @@ impl fmt::Display for FakeError {
 
 /// 一行 inbox_events。event_id 为 BIGINT IDENTITY 主键；来源 ID 与 content_hash 存于
 /// extra_metadata；dedup_key 为普通列（无唯一键，幂等靠应用层 SELECT-then-INSERT）；
-/// lease_token 为 UUID 围栏令牌；lease_expires_at 仅占位（B9 无过期语义）。
+/// lease_token 为 UUID 围栏令牌；lease_expires_at 为租约到期时间。
 #[derive(Debug, Clone)]
 pub struct InboxRow {
     pub agent_id: String,
@@ -532,14 +532,39 @@ impl FakeTx {
                     .unwrap_or_default();
                 Ok((0, rows))
             }
+            "inbox.reclaim_expired" => {
+                let (agent, now) = (text(p, 0), micros(p, 1));
+                let mut affected = 0;
+                for row in self.state.inbox.iter_mut() {
+                    if row.agent_id == agent
+                        && row.status == "processing"
+                        && row.lease_expires_at.map_or(true, |expires| expires <= now)
+                    {
+                        // 预算耗尽者直接终结，避免回到 pending 后永远领不到。
+                        if row.attempts >= row.max_attempts {
+                            row.status = "failed".into();
+                            row.last_error = Some("lease expired".into());
+                            row.processed_at = Some(now);
+                        } else {
+                            row.status = "pending".into();
+                        }
+                        row.lease_owner = None;
+                        row.lease_token = None;
+                        row.lease_expires_at = None;
+                        row.updated_at = now;
+                        affected += 1;
+                    }
+                }
+                Ok((affected, Vec::new()))
+            }
             "inbox.select_active_lease" => {
-                // B9：任何 processing 行都阻塞（无过期条件、不看持有者）。仅 agent 参数。
-                let agent = text(p, 0);
-                let active = self
-                    .state
-                    .inbox
-                    .iter()
-                    .any(|row| row.agent_id == agent && row.status == "processing");
+                // 未过期的 processing 行阻塞领取；过期行由 reclaim 先清理。
+                let (agent, now) = (text(p, 0), micros(p, 1));
+                let active = self.state.inbox.iter().any(|row| {
+                    row.agent_id == agent
+                        && row.status == "processing"
+                        && row.lease_expires_at.map_or(true, |expires| expires > now)
+                });
                 let rows = if active {
                     vec![Row(vec![Value::BigInt(1)])]
                 } else {
@@ -605,6 +630,7 @@ impl FakeTx {
             "inbox.mark_processing" => {
                 let (agent, worker, token) = (text(p, 0), text(p, 1), text(p, 2));
                 let (now, event_ids, batch_size) = (micros(p, 3), id_array(p, 4), int(p, 5));
+                let expires = micros(p, 6);
                 // 全有或全无计数守卫：仅当选中 event_id 全部仍 pending 时整批标记。
                 let pending_count = self
                     .state
@@ -628,7 +654,7 @@ impl FakeTx {
                         row.lease_owner = Some(worker.clone());
                         row.lease_token = Some(token.clone());
                         row.attempts += 1;
-                        // B9：不写 lease_expires_at。
+                        row.lease_expires_at = Some(expires);
                         row.updated_at = now;
                         affected += 1;
                     }
@@ -640,9 +666,9 @@ impl FakeTx {
                 let (now, token) = (micros(p, 2), text(p, 3));
                 let mut affected = 0;
                 for row in self.inbox_rows_mut(&agent, &event_ids) {
-                    // B9：仅 processing + lease_token 围栏（无过期条件）。
                     if row.status == "processing"
                         && row.lease_token.as_deref() == Some(token.as_str())
+                        && row.lease_expires_at.is_some_and(|expires| expires > now)
                     {
                         row.status = "done".into();
                         row.processed_at = Some(now);
@@ -659,10 +685,28 @@ impl FakeTx {
                 for row in self.inbox_rows_mut(&agent, &event_ids) {
                     if row.status == "processing"
                         && row.lease_token.as_deref() == Some(token.as_str())
+                        && row.lease_expires_at.is_some_and(|expires| expires > now)
                     {
                         row.status = "failed".into();
                         row.last_error = Some(reason.clone());
                         row.processed_at = Some(now);
+                        row.updated_at = now;
+                        affected += 1;
+                    }
+                }
+                Ok((affected, Vec::new()))
+            }
+            "inbox.extend_lease" => {
+                let (agent, token, expires, now) =
+                    (text(p, 0), text(p, 1), micros(p, 2), micros(p, 3));
+                let mut affected = 0;
+                for row in self.state.inbox.iter_mut() {
+                    if row.agent_id == agent
+                        && row.status == "processing"
+                        && row.lease_token.as_deref() == Some(token.as_str())
+                        && row.lease_expires_at.is_some_and(|current| current > now)
+                    {
+                        row.lease_expires_at = Some(expires);
                         row.updated_at = now;
                         affected += 1;
                     }
@@ -719,6 +763,26 @@ impl FakeTx {
                             opt_text_value(&row.lease_token),
                         ])
                     })
+                    .collect();
+                Ok((0, rows))
+            }
+            "inbox.select_event_ids_by_lease" => {
+                let (agent, token) = (text(p, 0), text(p, 1));
+                // 只取当前令牌持有的 processing 事件，按 event_id 排序。
+                let mut rows: Vec<&InboxRow> = self
+                    .state
+                    .inbox
+                    .iter()
+                    .filter(|row| {
+                        row.agent_id == agent
+                            && row.status == "processing"
+                            && row.lease_token.as_deref() == Some(token.as_str())
+                    })
+                    .collect();
+                rows.sort_by_key(|row| row.event_id);
+                let rows = rows
+                    .into_iter()
+                    .map(|row| Row(vec![Value::BigInt(row.event_id)]))
                     .collect();
                 Ok((0, rows))
             }
@@ -847,7 +911,7 @@ impl FakeTx {
                 row.status = "dispatching".into();
                 row.lease_owner = Some(worker);
                 row.lease_token = Some(token);
-                // lease_expires_at 仅满足 dispatching CHECK（B9 无过期语义）。
+                // 领取时写入租约到期时间。
                 row.lease_expires_at = Some(expires);
                 row.updated_at = now;
                 Ok((1, vec![Self::lease_outbox_row(row)]))
@@ -858,7 +922,8 @@ impl FakeTx {
                 let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
                         if row.status == "dispatching"
-                            && row.lease_token.as_deref() == Some(token.as_str()) =>
+                            && row.lease_token.as_deref() == Some(token.as_str())
+                            && row.lease_expires_at.is_some_and(|expires| expires > now) =>
                     {
                         row.status = "done".into();
                         row.dispatched_at = Some(now);
@@ -879,7 +944,8 @@ impl FakeTx {
                 let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
                         if row.status == "dispatching"
-                            && row.lease_token.as_deref() == Some(token.as_str()) =>
+                            && row.lease_token.as_deref() == Some(token.as_str())
+                            && row.lease_expires_at.is_some_and(|expires| expires > now) =>
                     {
                         row.status = "done".into();
                         row.dispatched_at = Some(now);
@@ -911,6 +977,23 @@ impl FakeTx {
                     .collect();
                 Ok((0, rows))
             }
+            "outbox.extend_lease" => {
+                let (agent, outbox_id, token) = (text(p, 0), int(p, 1), text(p, 2));
+                let (expires, now) = (micros(p, 3), micros(p, 4));
+                let affected = match self.outbox_row_mut(&agent, outbox_id) {
+                    Some(row)
+                        if row.status == "dispatching"
+                            && row.lease_token.as_deref() == Some(token.as_str())
+                            && row.lease_expires_at.is_some_and(|current| current > now) =>
+                    {
+                        row.lease_expires_at = Some(expires);
+                        row.updated_at = now;
+                        1
+                    }
+                    _ => 0,
+                };
+                Ok((affected, Vec::new()))
+            }
             "outbox.retry_pending" => {
                 let (agent, outbox_id) = (text(p, 0), int(p, 1));
                 let (retry_at, error, now, token) =
@@ -918,7 +1001,8 @@ impl FakeTx {
                 let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
                         if row.status == "dispatching"
-                            && row.lease_token.as_deref() == Some(token.as_str()) =>
+                            && row.lease_token.as_deref() == Some(token.as_str())
+                            && row.lease_expires_at.is_some_and(|expires| expires > now) =>
                     {
                         row.status = "pending".into();
                         row.attempts += 1;
@@ -940,7 +1024,8 @@ impl FakeTx {
                 let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
                         if row.status == "dispatching"
-                            && row.lease_token.as_deref() == Some(token.as_str()) =>
+                            && row.lease_token.as_deref() == Some(token.as_str())
+                            && row.lease_expires_at.is_some_and(|expires| expires > now) =>
                     {
                         row.status = "dead".into();
                         row.last_error = Some(reason);
@@ -960,9 +1045,9 @@ impl FakeTx {
                     (text(p, 0), int(p, 1), text(p, 2), micros(p, 3), text(p, 4));
                 let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
-                        if (row.status == "dispatching"
-                            && row.lease_token.as_deref() == Some(token.as_str()))
-                            || row.status == "pending" =>
+                        if row.status == "dispatching"
+                            && row.lease_token.as_deref() == Some(token.as_str())
+                            && row.lease_expires_at.is_some_and(|expires| expires > now) =>
                     {
                         row.status = "dead".into();
                         row.last_error = Some(reason);
@@ -983,7 +1068,8 @@ impl FakeTx {
                 let affected = match self.outbox_row_mut(&agent, outbox_id) {
                     Some(row)
                         if row.status == "dispatching"
-                            && row.lease_token.as_deref() == Some(token.as_str()) =>
+                            && row.lease_token.as_deref() == Some(token.as_str())
+                            && row.lease_expires_at.is_some_and(|expires| expires > now) =>
                     {
                         row.last_error = Some(reason);
                         row.updated_at = now;
@@ -1018,6 +1104,18 @@ impl FakeTx {
                     .iter()
                     .filter(|row| row.agent_id == agent && row.outbox_id == outbox_id)
                     .map(Self::lease_outbox_row)
+                    .collect();
+                Ok((0, rows))
+            }
+            "outbox.select_correlation" => {
+                // 扩展层投递上下文访问器（#13）：按 outbox_id 取回 correlation jsonb。
+                let (agent, outbox_id) = (text(p, 0), int(p, 1));
+                let rows = self
+                    .state
+                    .outbox
+                    .iter()
+                    .filter(|row| row.agent_id == agent && row.outbox_id == outbox_id)
+                    .map(|row| Row(vec![Value::json(row.correlation.clone())]))
                     .collect();
                 Ok((0, rows))
             }
@@ -1197,7 +1295,7 @@ impl FakeTx {
                 Ok((0, rows))
             }
             "ledger.claim_candidates" => {
-                // B9：只领未持租约（lease_token IS NULL）的 maybe_sent 行，无过期条件。仅 agent 参数。
+                // 只领未持租约（lease_token IS NULL）的 maybe_sent 行。仅 agent 参数。
                 let agent = text(p, 0);
                 let mut rows: Vec<&LedgerRow> = self
                     .state

@@ -17,7 +17,7 @@ pub(super) struct Active {
 }
 
 pub use crate::async_delivery::worker::SettlementError;
-impl crate::async_delivery::worker::AtomicSettlement for Queues {}
+impl crate::async_delivery::worker::SettlementWrites for Queues {}
 pub struct MockTx {
     queue: Queues,
     outputs: Vec<Message>,

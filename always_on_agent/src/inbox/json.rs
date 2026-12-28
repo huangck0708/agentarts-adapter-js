@@ -35,6 +35,7 @@ impl Json {
             .map_err(|_| JsonError("payload is not valid UTF-8".into()))?;
         let mut parser = Parser {
             bytes: text.as_bytes(),
+            text,
             pos: 0,
         };
         let value = parser.value(0)?;
@@ -135,6 +136,7 @@ pub fn write_json_string(out: &mut Vec<u8>, value: &str) {
 
 struct Parser<'a> {
     bytes: &'a [u8],
+    text: &'a str,
     pos: usize,
 }
 
@@ -293,9 +295,8 @@ impl<'a> Parser<'a> {
                 _ => {
                     // 回退一个字节，读取一个完整 UTF-8 字符。
                     self.pos -= 1;
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| JsonError("invalid UTF-8 in string".into()))?;
-                    let ch = rest
+                    // 入口已整体校验 UTF-8，此处直接按字符解码，避免逐字符重验尾部（O(n²)）。
+                    let ch = self.text[self.pos..]
                         .chars()
                         .next()
                         .ok_or_else(|| JsonError("empty string tail".into()))?;
@@ -416,5 +417,20 @@ mod tests {
     fn depth_limit_is_enforced() {
         let deep = format!("{}1{}", "[".repeat(70), "]".repeat(70));
         assert!(Json::parse(deep.as_bytes()).is_err());
+    }
+
+    // #1：字符串解码改为按字符前进（不再逐字符重验尾部），长字符串须正确且线性解析。
+    #[test]
+    fn long_string_parses_correctly() {
+        let long = "a".repeat(200_000);
+        let text = format!("{{\"text\":\"{long}\"}}");
+        let value = Json::parse(text.as_bytes()).unwrap();
+        assert_eq!(value.str_field("text").unwrap().len(), long.len());
+    }
+
+    #[test]
+    fn escapes_and_multibyte_decode_correctly() {
+        let value = Json::parse(b"{\"s\":\"a\\\"b\\\\c\\n\\t\\u0041\\u4e2d\"}").unwrap();
+        assert_eq!(value.str_field("s").unwrap(), "a\"b\\c\n\tA中");
     }
 }

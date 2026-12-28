@@ -13,6 +13,9 @@ use crate::lakebase::time::parse_rfc3339;
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
+/// 请求体上限（128 MiB）：解析前先拒超长 body，避免大载荷把单次入队拖垮并占满 worker。
+const MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiResponse {
     pub status: u16,
@@ -91,6 +94,9 @@ where
     if agent_id.is_empty() {
         return invalid("empty agent binding");
     }
+    if body.len() > MAX_BODY_BYTES {
+        return invalid("body too large");
+    }
     let request = match Json::parse(body) {
         Ok(value) => value,
         Err(_) => return invalid("body must be JSON"),
@@ -127,7 +133,16 @@ where
             let Some(session_id) = session_text.filter(|value| !value.is_empty()) else {
                 return invalid("missing session_id");
             };
-            let Some(call_id) = request.str_field("call_id").filter(|v| !v.is_empty()) else {
+            // 兼容仓内审批样例：顶层 call_id 缺省时回退取 payload.call_id（可信回链核对）。
+            let payload_call = request
+                .get("payload")
+                .and_then(|value| value.str_field("call_id"))
+                .filter(|v| !v.is_empty());
+            let Some(call_id) = request
+                .str_field("call_id")
+                .filter(|v| !v.is_empty())
+                .or(payload_call)
+            else {
                 return invalid("missing call_id");
             };
             EventKind::ApprovalReply {
@@ -329,5 +344,42 @@ mod tests {
                 std::task::Poll::Pending => std::hint::spin_loop(),
             }
         }
+    }
+
+    // #1：解析前先拒超过 128 MiB 的 body（即便内容非法也先按超长拒绝）。
+    #[test]
+    fn oversized_body_rejected_before_parse() {
+        let body = vec![b' '; MAX_BODY_BYTES + 1];
+        let response = futures_lite_block_on(handle_enqueue(
+            &writer(Ok(EnqueueResult::Accepted)),
+            "agent-1",
+            &body,
+            "scope",
+            UNIX_EPOCH,
+        ));
+        assert_eq!(response.status, 400);
+    }
+
+    // #8：仓内审批样例形状（call_id/actor_id 在 payload，顶层无 call_id/operator_id）端到端入队成功。
+    #[test]
+    fn approval_sample_end_to_end_accepted() {
+        use crate::inbox::store::PgInbox;
+        use crate::lakebase::fake::{FakeClock, FakeDb};
+        use std::sync::Arc;
+        let db = FakeDb::new();
+        let clock = Arc::new(FakeClock::new(
+            UNIX_EPOCH + std::time::Duration::from_secs(1_000),
+        ));
+        let writer = PgInbox::new(db.clone(), "tenant-a", "w-1").with_clock(clock);
+        let body = r#"{"event_id":"approval-1","event_type":"approval_reply","source_type":"callback","session_id":"session-chat-01","created_at":"1970-01-01T00:16:40Z","source_metadata":{"provider":"im","channel_id":"c-1","bot_id":"b-1","conversation_id":"g-1","sender_id":"approver"},"payload":{"callback_anchor_id":"card-72","decision":"allow","call_id":"call-6","actor_id":"user-9"}}"#;
+        let response = futures_lite_block_on(handle_enqueue(
+            &writer,
+            "agent-1",
+            body.as_bytes(),
+            "scope",
+            UNIX_EPOCH,
+        ));
+        assert_eq!(response.status, 202);
+        assert_eq!(db.snapshot().inbox.len(), 1);
     }
 }

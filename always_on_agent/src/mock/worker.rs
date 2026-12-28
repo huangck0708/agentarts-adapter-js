@@ -187,7 +187,7 @@ mod tests {
         api_handler::{ApiHandler, Caller, Handler, HandlerDependencies},
         async_delivery::{
             outbox::{OutboxWriter, WriteError},
-            worker::AtomicSettlement,
+            worker::SettlementWrites,
         },
         correlation::Bindings,
         delivery::{Instance, InstanceBound},
@@ -214,7 +214,7 @@ mod tests {
             self.0.begin().await
         }
     }
-    impl AtomicSettlement for Database {}
+    impl SettlementWrites for Database {}
     impl OutboxWriter for Outputs {
         type Tx = MockTx;
         async fn enqueue(&self, tx: &mut MockTx, output: WorkerOutput) -> Result<(), WriteError> {
@@ -335,7 +335,7 @@ mod tests {
             }
         }
     }
-    impl AtomicSettlement for FailingStore<'_> {}
+    impl SettlementWrites for FailingStore<'_> {}
     impl OutboxWriter for FailingStore<'_> {
         type Tx = Fault;
         async fn enqueue(&self, tx: &mut Fault, _: WorkerOutput) -> Result<(), WriteError> {

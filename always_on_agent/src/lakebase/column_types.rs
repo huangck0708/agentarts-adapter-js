@@ -39,6 +39,7 @@ pub fn result_column_types(statement_name: &str) -> Option<&'static [ColType]> {
         "inbox.select_active_lease" => &[ColType::Int],
         "inbox.select_pending" => &[ColType::BigInt, ColType::Text, ColType::Text, ColType::Json],
         "inbox.select_settlement" => &[ColType::BigInt, ColType::Text, ColType::Text],
+        "inbox.select_event_ids_by_lease" => &[ColType::BigInt],
         "inbox.select_replay_state" => &[ColType::Text, ColType::Int, ColType::Int],
         "inbox.select_events_by_id" => &[
             ColType::BigInt,

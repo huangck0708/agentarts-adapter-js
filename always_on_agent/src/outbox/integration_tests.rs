@@ -1,6 +1,6 @@
 //! Outbox × LakeBase 契约集成测试（内存 FakeDb）。覆盖：C2 不去重入队（至少一次）、
 //! 单语句 NOT EXISTS dispatching 互斥下的每 Agent 串行 outbox_id 排序、Agent 级队头阻塞、
-//! 退避与预算、结果未知改道 ledger 核对、B9 无租约过期围栏、令牌围栏、通知四项校验与限流、
+//! 退避与预算、结果未知改道 ledger 核对、租约过期围栏、令牌围栏、通知四项校验与限流、
 //! HTTP 装配。
 //!
 //! 此处断言的列映射：attempts, dispatching, provider_message_id, last_error；
@@ -314,19 +314,21 @@ async_test!(unknown_resolutions_delivered_and_dead, {
     assert!(h.outbox.claim_unknown("agent-1").await.unwrap().is_none());
 });
 
-async_test!(clock_advance_does_not_fence_delivery_or_renew, {
+async_test!(lease_expiry_fences_settlement, {
     let h = Harness::new();
     h.enqueue(im_message("m-1", "t-A", "g-1")).await;
     let delivery = h.claim().await.unwrap();
-    // B9/C1：无租约过期/续租/回收。时钟大幅前进后 complete 与 renew 仍可用
-    // （围栏仅靠 lease_token 匹配，无 lease_expires_at 条件）。
+    // 租约过期后 renew 与结算均被围栏，行保持 dispatching 等待人工处置。
     h.clock.advance(Duration::from_secs(100_000));
-    h.outbox.renew(&delivery).await.unwrap();
-    h.outbox.mark_delivered(&delivery).await.unwrap();
-    assert_eq!(h.row("m-1").status, "done");
-    // 无过期回收：done 后正常领取与核对领取均为空。
-    assert!(h.claim().await.is_none());
-    assert!(h.outbox.claim_unknown("agent-1").await.unwrap().is_none());
+    assert!(matches!(
+        h.outbox.renew(&delivery).await.unwrap_err(),
+        OutboxError::LeaseFenced
+    ));
+    assert!(matches!(
+        h.outbox.mark_delivered(&delivery).await.unwrap_err(),
+        OutboxError::LeaseFenced
+    ));
+    assert_eq!(h.row("m-1").status, "dispatching");
 });
 
 enum LedgerReply {
@@ -394,7 +396,7 @@ async_test!(reconciler_requeues_after_explicit_unknown_when_absent, {
     let h = Harness::new();
     h.enqueue(im_message("m-1", "t-A", "g-1")).await;
     let delivery = h.claim().await.unwrap();
-    // B9：无过期回收。结果未知由 mark_unknown 显式改道 ledger，再由对账确认未发送 -> pending 重投。
+    // outbox 不回收过期行；结果未知由 mark_unknown 显式改道 ledger，再由对账确认未发送 -> pending 重投。
     h.outbox.mark_unknown(&delivery, "timeout").await.unwrap();
     let outcomes = reconciler(&h)
         .maintain_once(&StubLedger(LedgerReply::NotSent), "agent-1")
@@ -646,4 +648,73 @@ async_test!(tenant_isolation_between_outbox_databases, {
     assert_eq!(other_db.snapshot().outbox.len(), 1);
     assert!(other.claim_next("agent-1").await.unwrap().is_some());
     assert_eq!(h.row("m-1").status, "pending");
+});
+
+// #10：结果未知（maybe_sent）移交核对后，原投递租约不得 retry/renew/mark_delivered（防重复发送）。
+async_test!(maybe_sent_blocks_retry_renew_and_delivered, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let delivery = h.claim().await.unwrap();
+    h.outbox
+        .mark_unknown(&delivery, "network_timeout")
+        .await
+        .unwrap();
+    assert_eq!(h.ledger_row("m-1").unwrap().status, "maybe_sent");
+    assert!(matches!(
+        h.outbox.retry(&delivery, h.clock.now()).await.unwrap_err(),
+        OutboxError::InvalidState
+    ));
+    assert!(matches!(
+        h.outbox.renew(&delivery).await.unwrap_err(),
+        OutboxError::InvalidState
+    ));
+    assert!(matches!(
+        h.outbox.mark_delivered(&delivery).await.unwrap_err(),
+        OutboxError::InvalidState
+    ));
+    // 仍保持 dispatching 阻塞，须先经核对通道决定。
+    assert_eq!(h.row("m-1").status, "dispatching");
+    assert!(h.claim().await.is_none());
+});
+
+// #11：retry 回到 pending 后，旧 dispatching 句柄不得把消息置 dead（取消已安排的重试）。
+async_test!(stale_handle_cannot_dead_pending_after_retry, {
+    let h = Harness::new();
+    h.enqueue(im_message("m-1", "t-A", "g-1")).await;
+    let delivery = h.claim().await.unwrap();
+    h.outbox.retry(&delivery, h.clock.now()).await.unwrap();
+    assert_eq!(h.row("m-1").status, "pending");
+    // 旧句柄（行已非 dispatching）mark_dead 须被拒，pending 重试安排不被取消。
+    assert!(matches!(
+        h.outbox.mark_dead(&delivery, "stale").await.unwrap_err(),
+        OutboxError::InvalidState
+    ));
+    assert_eq!(h.row("m-1").status, "pending");
+    let d2 = h.claim().await.unwrap();
+    h.outbox.mark_delivered(&d2).await.unwrap();
+    assert_eq!(h.row("m-1").status, "done");
+});
+
+// #13：扩展层访问器按 outbox_id 取回投递上下文（conversation_id/channel/bot），冻结 Target 不携带。
+async_test!(delivery_context_exposes_routing_metadata, {
+    let h = Harness::new();
+    h.enqueue_spec(spec(im_message("m-1", "t-A", "g-1"))).await;
+    let outbox_id = h.row("m-1").outbox_id;
+    let context = h
+        .outbox
+        .delivery_context("agent-1", outbox_id)
+        .await
+        .unwrap();
+    assert_eq!(context.str_field("conversation_id"), Some("g-1"));
+    assert_eq!(context.str_field("channel_id"), Some("c-1"));
+    assert_eq!(context.str_field("bot_id"), Some("b-1"));
+    assert_eq!(context.str_field("thread_id"), Some("t-A"));
+    // 不存在的 outbox_id -> NotFound。
+    assert!(matches!(
+        h.outbox
+            .delivery_context("agent-1", 999_999)
+            .await
+            .unwrap_err(),
+        OutboxError::NotFound
+    ));
 });
