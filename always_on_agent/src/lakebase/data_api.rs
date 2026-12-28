@@ -17,16 +17,21 @@
 //! 鉴权（L3）：请求以 [`super::sign`]（V11-HMAC-SHA256，与 agentarts-sdk 数据面签名器
 //! 逐字节对拍；不签名 body/query，payload 恒为 UNSIGNED-PAYLOAD）签名；凭据见
 //! [`super::credential`]（AK/SK＋可选 STS，逐请求解析、不缓存）。契约另要求
-//! `X-Auth-Token`（IAM 用户 Token，§1.12 必填 M）：本通道在显式提供
-//! `ALWAYS_ON_AGENT_LAKEBASE_AUTH_TOKEN` 时附带该头；**IAM 用户 Token 的获取流程
-//! （用户名/密码 → IAM token）本期未实现**，凭据模块无该来源——记待决（owner 王军/
-//! 架构师，设计 §11：若网关以 V11 签名替代 IAM Token 须联调记录差异，否则 401），
-//! 不阻断 V11 签名通道。响应字段 columns/rows/row_count/is_select 全可选（O），解析
-//! 容忍缺失（rows=[]、is_select 按行推断、row_count 默认 0），不按必需解析。
+//! `X-Auth-Token`（IAM 用户 Token，§1.12 必填 M）：取值优先级为 ① 显式
+//! `ALWAYS_ON_AGENT_LAKEBASE_AUTH_TOKEN` 覆盖 → ② [`super::iam_token`] 获取流程
+//! （password 法 `iam_30_0001`，缓存复用、到期前刷新；经 [`IamTokenProvider`] 缝注入，
+//! `http` feature 下 [`super::iam_token::default_iam_token_provider`] 按
+//! `ALWAYS_ON_AGENT_LAKEBASE_IAM_*` 环境变量自动装配）→ ③ 均未提供则不附带该头，
+//! 退回 V11 签名通道（设计 §11：若网关以 V11 签名替代 IAM Token 须联调记录差异，
+//! 否则 401）。经获取流程取得的 Token 若被网关以 401「The token must be updated」
+//! 拒绝（中途失效），强制 [`IamTokenProvider::refresh`] 刷新一次重试。获取流程失败
+//! 映射为 [`DataApiError::Credential`]，不静默丢弃。响应字段 columns/rows/row_count/
+//! is_select 全可选（O），解析容忍缺失（rows=[]、is_select 按行推断、row_count 默认 0）。
 
 use super::column_types;
 use super::config::{ConfigError, DataApiConfig, split_url};
-use super::credential::{CredentialError, CredentialProvider};
+use super::credential::{Credential, CredentialError, CredentialProvider};
+use super::iam_token::IamTokenProvider;
 use super::sign::{SignRequest, format_sdk_date, sign};
 use super::{LakeBase, Row, SqlTransaction, Statement, Transaction, Value};
 use crate::inbox::json::{Json, write_json_string};
@@ -38,8 +43,8 @@ use std::time::SystemTime;
 /// Data API 单条 SQL 长度上限（字符数，契约 1~10000）。
 pub const MAX_SQL_CHARS: usize = 10000;
 
-/// 显式 IAM 用户 Token 来源（契约 `X-Auth-Token` 必填 M）。本期凭据模块无 IAM 用户
-/// Token 获取流程，仅在显式设置本变量时附带该头；缺省不阻断 V11 签名通道（待决 §11）。
+/// 显式 IAM 用户 Token 覆盖（契约 `X-Auth-Token` 必填 M）。设置本变量时优先于
+/// [`super::iam_token`] 获取流程；均未提供时退回 V11 签名通道（设计 §11）。
 pub const AUTH_TOKEN_ENV: &str = "ALWAYS_ON_AGENT_LAKEBASE_AUTH_TOKEN";
 
 /// Data API 通道错误。
@@ -171,22 +176,29 @@ impl HttpTransport for UreqTransport {
     }
 }
 
-/// Data API 客户端：签名并执行 SQL。凭据逐请求解析、不缓存。
+/// Data API 客户端：签名并执行 SQL。凭据逐请求解析、不缓存；IAM 用户 Token 经
+/// [`IamTokenProvider`] 缓存复用（到期前刷新）。
 #[derive(Clone)]
 pub struct DataApiClient {
     config: DataApiConfig,
     credentials: Arc<dyn CredentialProvider>,
     transport: Arc<dyn HttpTransport>,
+    iam_token: Option<Arc<dyn IamTokenProvider>>,
 }
 
 impl DataApiClient {
-    /// 以真实传输构造（需 `http` feature）。
+    /// 以真实传输构造（需 `http` feature）。若环境变量完整配置了 IAM 用户名/密码/账号名，
+    /// 自动装配 [`super::iam_token::default_iam_token_provider`] 获取流程。
     #[cfg(feature = "http")]
     pub fn new(config: DataApiConfig, credentials: Arc<dyn CredentialProvider>) -> Self {
-        Self::with_transport(config, credentials, Arc::new(UreqTransport::default()))
+        let client = Self::with_transport(config, credentials, Arc::new(UreqTransport::default()));
+        match super::iam_token::default_iam_token_provider() {
+            Some(provider) => client.with_iam_token(provider),
+            None => client,
+        }
     }
 
-    /// 以指定传输构造（测试注入）。
+    /// 以指定传输构造（测试注入）。IAM Token 获取流程缺省不装配。
     pub fn with_transport(
         config: DataApiConfig,
         credentials: Arc<dyn CredentialProvider>,
@@ -196,7 +208,15 @@ impl DataApiClient {
             config,
             credentials,
             transport,
+            iam_token: None,
         }
+    }
+
+    /// 装配 IAM 用户 Token 获取流程（链式）。`X-Auth-Token` 取值仍优先显式
+    /// [`AUTH_TOKEN_ENV`] 覆盖，其次本来源。
+    pub fn with_iam_token(mut self, provider: Arc<dyn IamTokenProvider>) -> Self {
+        self.iam_token = Some(provider);
+        self
     }
 
     pub fn config(&self) -> &DataApiConfig {
@@ -209,10 +229,10 @@ impl DataApiClient {
         if len == 0 || len > MAX_SQL_CHARS {
             return Err(DataApiError::SqlLength(len));
         }
-        let mut body = Vec::new();
-        body.extend_from_slice(b"{\"sql\":");
-        write_json_string(&mut body, sql);
-        body.push(b'}');
+        let mut sql_body = Vec::new();
+        sql_body.extend_from_slice(b"{\"sql\":");
+        write_json_string(&mut sql_body, sql);
+        sql_body.push(b'}');
 
         let credential = self.credentials.resolve()?;
         if self.config.region.trim().is_empty() {
@@ -223,33 +243,78 @@ impl DataApiClient {
         let url = self.config.execute_url();
         let (host, path) = split_url(&url)
             .ok_or_else(|| DataApiError::Config(format!("invalid execute URL: {url}")))?;
+
+        // X-Auth-Token（IAM 用户 Token，契约必填 M）取值优先级：
+        // ① 显式 env 覆盖 → ② IAM 获取流程（失败映射 Credential，不静默丢弃）→ ③ 无。
+        let env_token = env::var(AUTH_TOKEN_ENV)
+            .ok()
+            .filter(|t| !t.trim().is_empty());
+        let auth_token = match (&env_token, &self.iam_token) {
+            (Some(token), _) => Some(token.clone()),
+            (None, Some(provider)) => Some(provider.token().map_err(|error| {
+                DataApiError::Credential(format!("IAM token acquisition failed: {error}"))
+            })?),
+            (None, None) => None,
+        };
+
+        let result = self.dispatch(
+            &sql_body,
+            &credential,
+            &host,
+            &path,
+            &url,
+            auth_token.as_deref(),
+        );
+        // 经获取流程取得的 Token 被网关以 401「The token must be updated」拒绝（中途
+        // 失效）→ 强制刷新一次重试（显式 env 覆盖不刷新，由调用方负责）。
+        let retry_provider = match (&self.iam_token, &result) {
+            (Some(provider), Err(DataApiError::Http { status: 401, body }))
+                if env_token.is_none() && body.contains("token must be updated") =>
+            {
+                Some(provider)
+            }
+            _ => None,
+        };
+        if let Some(provider) = retry_provider {
+            let fresh = provider.refresh().map_err(|error| {
+                DataApiError::Credential(format!("IAM token refresh failed: {error}"))
+            })?;
+            return self.dispatch(&sql_body, &credential, &host, &path, &url, Some(&fresh));
+        }
+        result
+    }
+
+    /// 签名并发送一次 execute 请求（携带可选 `X-Auth-Token`），解析响应。
+    fn dispatch(
+        &self,
+        sql_body: &[u8],
+        credential: &Credential,
+        host: &str,
+        path: &str,
+        url: &str,
+        auth_token: Option<&str>,
+    ) -> Result<ExecuteResponse, DataApiError> {
         let sdk_date = format_sdk_date(SystemTime::now());
         let mut extra_headers = vec![("content-type".to_owned(), "application/json".to_owned())];
         if let Some(token) = &credential.security_token {
             extra_headers.push(("X-Security-Token".to_owned(), token.clone()));
         }
-        // X-Auth-Token（IAM 用户 Token，契约必填 M）：仅在显式提供时附带；
-        // IAM 用户 Token 获取流程本期未实现（待决 §11），不阻断 V11 签名通道。
-        if let Some(token) = env::var(AUTH_TOKEN_ENV)
-            .ok()
-            .filter(|t| !t.trim().is_empty())
-        {
-            extra_headers.push(("X-Auth-Token".to_owned(), token));
+        if let Some(token) = auth_token {
+            extra_headers.push(("X-Auth-Token".to_owned(), token.to_owned()));
         }
         let signed = sign(&SignRequest {
             method: "POST",
-            host: &host,
-            path: &path,
+            host,
+            path,
             region: &self.config.region,
             extra_headers: &extra_headers,
             access_key: &credential.access_key,
             secret_key: &credential.secret_key,
             sdk_date: &sdk_date,
         });
-
         let response = self
             .transport
-            .post(&url, &signed.headers, &body)
+            .post(url, &signed.headers, sql_body)
             .map_err(DataApiError::Transport)?;
         if !(200..300).contains(&response.status) {
             return Err(DataApiError::Http {
@@ -781,6 +846,7 @@ mod tests {
 
     #[test]
     fn auth_token_header_attached_when_provided() {
+        let _env = ENV_LOCK.lock().unwrap();
         // X-Auth-Token 仅在显式设置环境变量时附带（IAM 用户 Token 待决 §11）。
         unsafe { std::env::set_var(AUTH_TOKEN_ENV, "IAM-TOKEN-xyz") };
         let transport =
@@ -793,6 +859,177 @@ mod tests {
                 .iter()
                 .any(|(key, value)| key == "X-Auth-Token" && value == "IAM-TOKEN-xyz")
         );
+        unsafe { std::env::remove_var(AUTH_TOKEN_ENV) };
+    }
+
+    use crate::lakebase::iam_token::IamTokenError;
+    use std::collections::VecDeque;
+
+    /// 进程序全局环境变量互斥：AUTH_TOKEN_ENV 测试串行化，避免并行 set/remove 竞态。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct FakeIamProvider {
+        token: Result<String, IamTokenError>,
+        refreshed: Result<String, IamTokenError>,
+        refresh_calls: Mutex<usize>,
+    }
+
+    impl IamTokenProvider for FakeIamProvider {
+        fn token(&self) -> Result<String, IamTokenError> {
+            self.token.clone()
+        }
+        fn refresh(&self) -> Result<String, IamTokenError> {
+            *self.refresh_calls.lock().unwrap() += 1;
+            self.refreshed.clone()
+        }
+    }
+
+    fn provider(token: Result<String, IamTokenError>) -> Arc<FakeIamProvider> {
+        Arc::new(FakeIamProvider {
+            refreshed: token.clone(),
+            token,
+            refresh_calls: Mutex::new(0),
+        })
+    }
+
+    struct ScriptedTransport {
+        responses: Mutex<VecDeque<Result<HttpResponse, String>>>,
+        captured: Mutex<Vec<Captured>>,
+    }
+
+    impl HttpTransport for ScriptedTransport {
+        fn post(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+            body: &[u8],
+        ) -> Result<HttpResponse, String> {
+            self.captured
+                .lock()
+                .unwrap()
+                .push((url.to_owned(), headers.to_vec(), body.to_vec()));
+            let mut queue = self.responses.lock().unwrap();
+            if queue.len() > 1 {
+                queue.pop_front().unwrap()
+            } else {
+                queue.front().cloned().unwrap()
+            }
+        }
+    }
+
+    fn ok_body() -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            body: r#"{"columns":[],"rows":[],"row_count":0,"is_select":false}"#.into(),
+        }
+    }
+
+    #[test]
+    fn iam_provider_token_attached() {
+        let _env = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::remove_var(AUTH_TOKEN_ENV) };
+        let transport =
+            FakeTransport::ok(r#"{"columns":[],"rows":[],"row_count":0,"is_select":false}"#);
+        let api = DataApiClient::with_transport(config(), credential(), transport.clone())
+            .with_iam_token(provider(Ok("IAM-ACQUIRED".into())));
+        api.execute_sql("SELECT 1").unwrap();
+        let (_, headers, _) = transport.captured.lock().unwrap().clone().unwrap();
+        assert!(
+            headers
+                .iter()
+                .any(|(key, value)| key == "X-Auth-Token" && value == "IAM-ACQUIRED")
+        );
+    }
+
+    #[test]
+    fn env_override_precedes_iam_provider() {
+        let _env = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::set_var(AUTH_TOKEN_ENV, "ENV-TOKEN") };
+        let transport =
+            FakeTransport::ok(r#"{"columns":[],"rows":[],"row_count":0,"is_select":false}"#);
+        let api = DataApiClient::with_transport(config(), credential(), transport.clone())
+            .with_iam_token(provider(Ok("IAM-ACQUIRED".into())));
+        api.execute_sql("SELECT 1").unwrap();
+        let (_, headers, _) = transport.captured.lock().unwrap().clone().unwrap();
+        assert!(
+            headers
+                .iter()
+                .any(|(key, value)| key == "X-Auth-Token" && value == "ENV-TOKEN")
+        );
+        assert!(!headers.iter().any(|(_, value)| value == "IAM-ACQUIRED"));
+        unsafe { std::env::remove_var(AUTH_TOKEN_ENV) };
+    }
+
+    #[test]
+    fn iam_provider_failure_is_credential_error() {
+        let _env = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::remove_var(AUTH_TOKEN_ENV) };
+        let api = DataApiClient::with_transport(config(), credential(), FakeTransport::ok("{}"))
+            .with_iam_token(provider(Err(IamTokenError::Transport("iam down".into()))));
+        assert!(matches!(
+            api.execute_sql("SELECT 1"),
+            Err(DataApiError::Credential(_))
+        ));
+    }
+
+    #[test]
+    fn retry_once_on_token_must_be_updated() {
+        let _env = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::remove_var(AUTH_TOKEN_ENV) };
+        let iam = Arc::new(FakeIamProvider {
+            token: Ok("STALE".into()),
+            refreshed: Ok("FRESH".into()),
+            refresh_calls: Mutex::new(0),
+        });
+        let transport = Arc::new(ScriptedTransport {
+            responses: Mutex::new(VecDeque::from([
+                Ok(HttpResponse {
+                    status: 401,
+                    body: "The token must be updated".into(),
+                }),
+                Ok(ok_body()),
+            ])),
+            captured: Mutex::new(Vec::new()),
+        });
+        let api = DataApiClient::with_transport(config(), credential(), transport.clone())
+            .with_iam_token(iam.clone());
+        api.execute_sql("SELECT 1").unwrap();
+        assert_eq!(*iam.refresh_calls.lock().unwrap(), 1);
+        let captured = transport.captured.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "X-Auth-Token" && v == "STALE")
+        );
+        assert!(
+            captured[1]
+                .1
+                .iter()
+                .any(|(k, v)| k == "X-Auth-Token" && v == "FRESH")
+        );
+    }
+
+    #[test]
+    fn env_override_401_does_not_refresh() {
+        let _env = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::set_var(AUTH_TOKEN_ENV, "ENV-TOKEN") };
+        let iam = provider(Ok("IAM-ACQUIRED".into()));
+        let transport = Arc::new(FakeTransport {
+            response: Ok(HttpResponse {
+                status: 401,
+                body: "The token must be updated".into(),
+            }),
+            captured: Mutex::new(None),
+        });
+        let api = DataApiClient::with_transport(config(), credential(), transport)
+            .with_iam_token(iam.clone());
+        assert!(matches!(
+            api.execute_sql("SELECT 1"),
+            Err(DataApiError::Http { status: 401, .. })
+        ));
+        assert_eq!(*iam.refresh_calls.lock().unwrap(), 0);
         unsafe { std::env::remove_var(AUTH_TOKEN_ENV) };
     }
 }

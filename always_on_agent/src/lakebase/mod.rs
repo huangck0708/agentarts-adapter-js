@@ -7,6 +7,7 @@ pub mod column_types;
 pub mod config;
 pub mod credential;
 pub mod data_api;
+pub mod iam_token;
 pub mod migrate;
 pub mod sign;
 
