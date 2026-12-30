@@ -25,8 +25,8 @@ const INVALID_CALLBACK_TEXT: &str = "payload.callback_event.text must be a strin
 
 /// 任务类事件（trigger / schedule_fire / followup_fire）的执行会话 ID。
 ///
-/// 每次到期使用独立会话；由平台事件 ID 派生，重放同一事件时保持不变。
-pub fn task_session_id(event_id: i64) -> String {
+/// 每次到期使用独立会话；由来源事件 ID 派生，重放同一事件时保持不变。
+pub fn task_session_id(event_id: &str) -> String {
     format!("{TASK_SESSION_PREFIX}-{event_id}")
 }
 
@@ -119,7 +119,7 @@ where
 
 fn build_invocation(claimed: &ClaimedEvent) -> Result<Invocation, &'static str> {
     Ok(Invocation {
-        event_id: claimed.event_id.to_string(),
+        event_id: claimed.event.event_id.clone(),
         session_id: session_id(claimed)?,
         prompt: prompt_text(&claimed.event.kind, &claimed.event.payload)?,
     })
@@ -132,7 +132,7 @@ fn session_id(claimed: &ClaimedEvent) -> Result<String, &'static str> {
         Some(session_id) if session_id.trim().is_empty() => Err(MISSING_SESSION_ID),
         Some(session_id) if is_task_session(session_id) => Err(RESERVED_SESSION_ID),
         Some(session_id) => Ok(session_id.to_owned()),
-        None => Ok(task_session_id(claimed.event_id)),
+        None => Ok(task_session_id(&claimed.event.event_id)),
     }
 }
 

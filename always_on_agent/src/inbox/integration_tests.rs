@@ -1,5 +1,5 @@
 //! Inbox × LakeBase 契约集成测试（内存 FakeDb；验证语义而非 SQL 文本）。覆盖：
-//! 五元组去重与语义冲突、审批决策读回判重/判冲突、Agent 级单活与令牌围栏、
+//! 五元组去重与语义冲突、审批事件互不去重、Agent 级单活与令牌围栏、
 //! complete/fail/renew（租约过期围栏与领取前回收）、claim_one 单条领取、settlement 归属核对、
 //! 运维重放（含次数耗尽拒绝）与列表、租户隔离。
 use super::store::ScopedInboxWriter;
@@ -139,47 +139,46 @@ async_test!(approval_decision_stored_with_event, {
     );
     let snapshot = db.snapshot();
     assert_eq!(snapshot.inbox.len(), 1);
-    // 决策、操作者与来源 event_id 与事件本体一同存储（决策在 payload，来源 ID 在 extra_metadata）。
+    // 决策与操作者在 payload；平台事件 ID 是一等列。
     let row = &snapshot.inbox[0];
     assert_eq!(row.event_type, "approval_reply");
+    assert_eq!(row.event_id, "cb-1");
     let payload = crate::inbox::json::Json::parse(&row.payload).unwrap();
     assert_eq!(payload.str_field("decision"), Some("allow"));
     assert_eq!(payload.str_field("operator_id"), Some("alice"));
     assert_eq!(payload.str_field("call_id"), Some("call-1"));
-    let extra = crate::inbox::json::Json::parse(&row.extra_metadata).unwrap();
-    assert_eq!(extra.str_field("source_event_id"), Some("cb-1"));
 });
 
-async_test!(
-    approval_replay_same_decision_duplicate_conflicting_decision_rejected,
-    {
-        let db = FakeDb::new();
-        let writer = inbox(&db, "w-1");
-        writer
-            .enqueue(approval_event("cb-1", "call-1", "allow"))
-            .await
-            .unwrap();
-        // 同决策重放（不同 event_id）-> Duplicate；不新增事件行。
+async_test!(approval_decisions_are_not_deduplicated_per_call, {
+    // 存储层不再按 call_id 唯一化审批决策：每次回调都是独立事件，
+    // 「至多一个有效决策」由消费方处理（同一 call 的后续决策必须显式拒绝）。
+    let db = FakeDb::new();
+    let writer = inbox(&db, "w-1");
+    for event in [
+        approval_event("cb-1", "call-1", "allow"),
+        approval_event("cb-2", "call-1", "allow"),
+        approval_event("cb-3", "call-1", "deny"),
+    ] {
         assert_eq!(
-            writer
-                .enqueue(approval_event("cb-2", "call-1", "allow"))
-                .await
-                .unwrap(),
-            EnqueueResult::Duplicate
+            writer.enqueue(event).await.unwrap(),
+            EnqueueResult::Accepted
         );
-        // 冲突决策 -> DecisionConflict；不新增事件行。
-        let err = writer
-            .enqueue(approval_event("cb-3", "call-1", "deny"))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, InboxError::DecisionConflict));
-        let snapshot = db.snapshot();
-        assert_eq!(snapshot.inbox.len(), 1);
-        // 唯一的 approval_reply 事件仍承载 allow（冲突决策被拒，无新增行）。
-        let payload = crate::inbox::json::Json::parse(&snapshot.inbox[0].payload).unwrap();
-        assert_eq!(payload.str_field("decision"), Some("allow"));
     }
-);
+    let snapshot = db.snapshot();
+    assert_eq!(snapshot.inbox.len(), 3);
+    let decisions: Vec<_> = snapshot
+        .inbox
+        .iter()
+        .map(|row| {
+            crate::inbox::json::Json::parse(&row.payload)
+                .unwrap()
+                .str_field("decision")
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(decisions, ["allow", "allow", "deny"]);
+});
 
 async_test!(invalid_events_rejected_before_storage, {
     let db = FakeDb::new();
@@ -271,7 +270,7 @@ async_test!(claims_are_reclaimed_after_ttl, {
     // 超过租约 TTL 后，过期的 processing 行回到 pending，可被重新领取。
     clock.advance(Duration::from_secs(100_000));
     let reclaimed = writer.claim("agent-1").await.unwrap().expect("reclaim");
-    assert_eq!(reclaimed.events[0].event_id, claim.events[0].event_id);
+    assert_eq!(reclaimed.events[0].id, claim.events[0].id);
     assert_eq!(db.snapshot().inbox[0].status, "processing");
     assert_eq!(db.snapshot().inbox[0].attempts, 2);
 });
@@ -391,14 +390,14 @@ async_test!(fail_then_replay_preserves_attempts, {
     // 单活以未过期的 processing 行判定；failed 行不阻塞后续领取。
 
     // 运维重放：failed -> pending，按 identity event_id 定位，保留 attempts 计数。
-    let event_id = snapshot.inbox[0].event_id;
-    writer.replay("agent-1", event_id).await.unwrap();
+    let row_id = snapshot.inbox[0].id;
+    writer.replay("agent-1", row_id).await.unwrap();
     let row = &db.snapshot().inbox[0];
     assert_eq!(row.status, "pending");
     assert_eq!(row.attempts, 1);
     // 重放非 failed 行 -> NotFound。
     assert!(matches!(
-        writer.replay("agent-1", event_id).await.unwrap_err(),
+        writer.replay("agent-1", row_id).await.unwrap_err(),
         InboxError::NotFound
     ));
     // 重放后可重新领取。
@@ -421,8 +420,9 @@ async_test!(list_events_filters_by_status_and_session, {
         .await
         .unwrap();
     assert_eq!(filtered.len(), 1);
-    // source_event_id 为来源侧 ID；event_id 为平台 identity 主键（i64）。
-    assert_eq!(filtered[0].source_event_id, "im-2");
+    // event_id 为来源侧平台事件 ID；id 为 Inbox identity 主键。
+    assert_eq!(filtered[0].event_id, "im-2");
+    assert!(filtered[0].id > 0);
 });
 
 async_test!(tenant_isolation_between_databases, {
@@ -511,7 +511,7 @@ async_test!(claim_one_never_merges, {
     assert_eq!(second.events.len(), 1);
     assert_eq!(second.events[0].event.event_id, "im-2");
     // 平台事件实例 ID 随领取暴露。
-    assert!(second.events[0].event_id > first.events[0].event_id);
+    assert!(second.events[0].id > first.events[0].id);
     // 第二条仍在 processing：单活检查下不再领取。
     assert!(writer.claim_one("agent-1").await.unwrap().is_none());
 });
@@ -645,11 +645,11 @@ async_test!(replay_rejects_exhausted_budget, {
     writer.enqueue(user_event("im-1", "hello")).await.unwrap();
     let claim = writer.claim("agent-1").await.unwrap().unwrap();
     writer.fail(&claim, "handler_error").await.unwrap();
-    let event_id = db.snapshot().inbox[0].event_id;
+    let row_id = db.snapshot().inbox[0].id;
 
     // 恰好达到上限：重放被拒绝，事件保持 failed，不会回到永远无法领取的 pending。
     assert!(matches!(
-        writer.replay("agent-1", event_id).await.unwrap_err(),
+        writer.replay("agent-1", row_id).await.unwrap_err(),
         InboxError::BudgetExhausted
     ));
     let row = &db.snapshot().inbox[0];
@@ -659,10 +659,7 @@ async_test!(replay_rejects_exhausted_budget, {
 
     // 不存在的事件仍为 NotFound。
     assert!(matches!(
-        writer
-            .replay("agent-1", event_id + 1_000)
-            .await
-            .unwrap_err(),
+        writer.replay("agent-1", row_id + 1_000).await.unwrap_err(),
         InboxError::NotFound
     ));
 });

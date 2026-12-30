@@ -76,11 +76,12 @@ pub trait InboxWriter {
     ) -> impl Future<Output = Result<EnqueueResult, Self::Error>> + Send;
 }
 
-/// 一条已领取事件及其平台事件实例 ID。
+/// 一条已领取事件及其 Inbox 行号。
 #[derive(Debug, Clone)]
 pub struct ClaimedEvent {
-    /// `inbox.inbox_events.event_id`，平台事件实例 ID。
-    pub event_id: i64,
+    /// `inbox.inbox_events.id`，Inbox 行号；仅本库内有效。
+    pub id: i64,
+    /// 事件本体；`event.event_id` 仍是来源侧事件 ID。
     pub event: Event,
 }
 

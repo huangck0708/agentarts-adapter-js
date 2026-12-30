@@ -79,7 +79,7 @@ always_on_agent/
 | --- | --- |
 | 入站与领取 | 所有事件（含 Timer 到期）经 Handler 使用 `InboxWriter` 落库并通过 `Wake` 提示 Worker。Worker 使用 `InboxConsumer` 领取，丢失唤醒时补拉 |
 | 执行 | Worker 根据 Inbox 事件选择会话、合并任务，通过 `InvokeAgent` 调用 Adapter 的 `/invocations` |
-| 结算 | 模型运行期间不持有数据库事务。Worker 结算时先验证租约，再依次写入异步结果与 Inbox 完成；两次写入不共享事务，靠稳定 ID、唯一约束与租约围栏收敛。实时帧直达或静默结束时避免重复入队 |
+| 结算 | 模型运行期间不持有数据库事务。Worker 结算时先验证租约，再以单条条件 UPDATE 完成 Inbox；提交结果未知时按稳定 ID 与租约围栏核对。与 Outbox 的跨表结算需 Data API 单请求多语句事务，当前客户端尚未接入。实时帧直达或静默结束时避免重复入队 |
 | 投递与回复 | 写入方选择目标，Dispatcher 按 IM 目标保序，不同目标可并行，按[队列约束](docs/contracts/inbox-outbox.md)处理重试与死信。投递后登记锚点，回调经 Handler 反查，审批答复作为 `ApprovalReply` 重新入队 |
 | 日志与记忆 | `session_log` 维护可恢复的原始记录，`memory` 从记录中提取跨会话信息 |
 

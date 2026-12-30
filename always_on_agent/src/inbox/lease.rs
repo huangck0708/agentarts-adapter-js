@@ -5,7 +5,7 @@
 //! 事件永不合并；此类事件位于队首时自成一批。
 //!
 //! I4：合并组与独立事件**分别成批**——一次 claim 只领取一个合并组（或队首单个独立
-//! 事件），不再把后续独立事件补进合并组同一批，避免整批 `event_id = ANY` 围栏把独立
+//! 事件），不再把后续独立事件补进合并组同一批，避免整批 `id = ANY` 围栏把独立
 //! 事件误绑合并组租约。独立事件在后续 claim 中各自成批领取/结算。
 //!
 //! 租约到期后 processing 行可被回收重领（新令牌、attempts 递增），renew 延长租约；
@@ -35,11 +35,11 @@ impl Default for InboxParams {
     }
 }
 
-/// 参与批选择的候选（已按 priority, available_at, event_id 升序）。
+/// 参与批选择的候选（已按 priority, available_at, id 升序）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchCandidate {
-    /// 平台事件实例 ID（identity 主键）。
-    pub event_id: i64,
+    /// Inbox 行号（identity 主键）。
+    pub id: i64,
     /// 用户消息/@ 事件为 true；approval_reply / fire 为 false。
     pub mergeable: bool,
     pub session_id: Option<String>,
@@ -57,7 +57,7 @@ fn compatible(head: &BatchCandidate, next: &BatchCandidate) -> bool {
         && head.target_key == next.target_key
 }
 
-/// 从有序候选中选出待领取的 event_id 列表（保持输入顺序）。
+/// 从有序候选中选出待领取的 Inbox 行号列表（保持输入顺序）。
 ///
 /// 只返回队首合并组（连续兼容的用户消息/@）；队首为独立事件（approval/fire）时
 /// 只返回该单个事件。不再把合并组之外的独立事件补进同一批（I4）。
@@ -66,7 +66,7 @@ pub fn select_batch(candidates: &[BatchCandidate], params: &InboxParams) -> Vec<
     let Some(head) = candidates.first() else {
         return Vec::new();
     };
-    let mut selected = vec![head.event_id];
+    let mut selected = vec![head.id];
     if !head.mergeable {
         // approval_reply / fire：自成一批，不与任何事件合并。
         return selected;
@@ -77,7 +77,7 @@ pub fn select_batch(candidates: &[BatchCandidate], params: &InboxParams) -> Vec<
         if !compatible(head, &candidates[index]) {
             break;
         }
-        selected.push(candidates[index].event_id);
+        selected.push(candidates[index].id);
         index += 1;
     }
     selected
@@ -113,9 +113,9 @@ pub fn next_lease_id(worker_id: &str, now_micros: i64, counter: u64) -> String {
 mod tests {
     use super::*;
 
-    fn candidate(event_id: i64, session: &str, sender: &str) -> BatchCandidate {
+    fn candidate(id: i64, session: &str, sender: &str) -> BatchCandidate {
         BatchCandidate {
-            event_id,
+            id,
             mergeable: true,
             session_id: Some(session.into()),
             sender_id: sender.into(),
@@ -123,9 +123,9 @@ mod tests {
         }
     }
 
-    fn fire(event_id: i64) -> BatchCandidate {
+    fn fire(id: i64) -> BatchCandidate {
         BatchCandidate {
-            event_id,
+            id,
             mergeable: false,
             session_id: None,
             sender_id: String::new(),
@@ -186,7 +186,7 @@ mod tests {
         let candidates = vec![fire(1), fire(2), candidate(3, "s", "u")];
         assert_eq!(select_batch(&candidates, &InboxParams::default()), vec![1]);
         let approval = BatchCandidate {
-            event_id: 1,
+            id: 1,
             mergeable: false,
             session_id: Some("s".into()),
             sender_id: "u".into(),

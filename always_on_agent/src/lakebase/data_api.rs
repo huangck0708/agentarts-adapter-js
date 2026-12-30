@@ -805,17 +805,21 @@ mod tests {
     }
 
     crate::async_test!(lakebase_query_restores_declared_column_types, {
-        // notification.reserve 声明结果列 [Int]；JSON Number 还原为 Value::Int。
+        // inbox.select_ids_by_lease 声明结果列 [BigInt]；JSON Number 还原为 Value::BigInt。
         let transport =
             FakeTransport::ok(r#"{"columns":["n"],"rows":[[7]],"row_count":1,"is_select":true}"#);
         let api = client(transport);
         let mut tx = api.begin().await.unwrap();
         let rows = tx
-            .query(Statement::new("notification.reserve", "SELECT 1", vec![]))
+            .query(Statement::new(
+                "inbox.select_ids_by_lease",
+                "SELECT 1",
+                vec![],
+            ))
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].get(0), Some(&Value::Int(7)));
+        assert_eq!(rows[0].get(0), Some(&Value::BigInt(7)));
         tx.commit().await.unwrap();
     });
 

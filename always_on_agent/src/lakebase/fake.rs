@@ -6,8 +6,8 @@
 //! `lose_next_commit_receipt` 注入一次提交已生效但回执丢失。
 //! 它验证存储契约行为，而非 SQL 文本本身。
 //!
-//! schema 说明（架构师 DDL 基线）：inbox.event_id / outbox.outbox_id 为 BIGINT IDENTITY
-//! 主键（无 seq/序列/唯一键/索引）；来源 event_id 与 content_hash 存于 extra_metadata；
+//! schema 说明（架构师 DDL 基线）：inbox.id / outbox.outbox_id 为 BIGINT IDENTITY
+//! 主键；inbox.event_id 为来源事件 ID（text）；content_hash 存于 extra_metadata；
 //! outbox 无 stable_id（C2 不去重）、无 tenant_id、无 unknown 状态；message_id/kind/
 //! receipt_ref 存于 correlation；「结果未知」改道 ledger.maybe_sent（stable_id=outbox_id
 //! 字符串、outbox_id bigint）。租约语义：inbox 按未过期的 processing 行判单活并在领取前
@@ -52,13 +52,14 @@ impl fmt::Display for FakeError {
     }
 }
 
-/// 一行 inbox_events。event_id 为 BIGINT IDENTITY 主键；来源 ID 与 content_hash 存于
-/// extra_metadata；dedup_key 为普通列（无唯一键，幂等靠应用层 SELECT-then-INSERT）；
+/// 一行 inbox_events。id 为 BIGINT IDENTITY 主键；event_id 为来源事件 ID（text）；
+/// content_hash 存于 extra_metadata；dedup_key 有 (agent_id, dedup_key) 唯一约束；
 /// lease_token 为 UUID 围栏令牌；lease_expires_at 为租约到期时间。
 #[derive(Debug, Clone)]
 pub struct InboxRow {
     pub agent_id: String,
-    pub event_id: i64,
+    pub id: i64,
+    pub event_id: String,
     pub dedup_key: String,
     pub event_type: String,
     pub session_id: Option<String>,
@@ -88,7 +89,8 @@ pub struct InboxRow {
 pub struct OutboxRow {
     pub outbox_id: i64,
     pub agent_id: String,
-    pub event_id: Option<i64>,
+    /// 触发本次输出的 Inbox 行号（inbox.inbox_events.id）。
+    pub inbox_id: Option<i64>,
     pub session_id: String,
     pub target_channel: String,
     pub target_ref: Option<String>,
@@ -223,10 +225,11 @@ impl FakeDb {
     pub fn seed_session(&self, agent_id: &str, session_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.inbox_identity += 1;
-        let event_id = state.inbox_identity;
+        let id = state.inbox_identity;
         state.inbox.push(InboxRow {
             agent_id: agent_id.to_owned(),
-            event_id,
+            id,
+            event_id: format!("seed-{session_id}"),
             dedup_key: format!("session-seed:{session_id}"),
             event_type: "user_message".into(),
             session_id: Some(session_id.to_owned()),
@@ -348,27 +351,12 @@ fn opt_bigint_value(value: Option<i64>) -> Value {
     value.map(Value::BigInt).unwrap_or(Value::Null)
 }
 
-/// 从 approval_reply 事件载荷提取 call_id（用于审批冲突读回）。
-fn payload_call_id(payload: &[u8]) -> Option<String> {
-    Json::parse(payload)
-        .ok()
-        .and_then(|j| j.str_field("call_id").map(str::to_owned))
-}
-
-/// 从 extra_metadata 提取来源侧 event_id（用于运维列表）。
-fn extra_source_event_id(extra: &[u8]) -> String {
-    Json::parse(extra)
-        .ok()
-        .and_then(|j| j.str_field("source_event_id").map(str::to_owned))
-        .unwrap_or_default()
-}
-
 impl FakeTx {
     fn inbox_rows_mut(&mut self, agent: &str, event_ids: &[i64]) -> Vec<&mut InboxRow> {
         self.state
             .inbox
             .iter_mut()
-            .filter(|row| row.agent_id == agent && event_ids.contains(&row.event_id))
+            .filter(|row| row.agent_id == agent && event_ids.contains(&row.id))
             .collect()
     }
 
@@ -453,26 +441,36 @@ impl FakeTx {
     fn dispatch(&mut self, statement: Statement) -> Result<(u64, Vec<Row>), FakeError> {
         let p = &statement.params;
         match statement.name {
-            // ---- inbox（event_id IDENTITY 主键；无 seq/唯一键；幂等靠应用层先读后写）----
+            // ---- inbox（id IDENTITY 主键；event_id 为来源 ID；dedup_key 唯一）----
             "inbox.insert_event" => {
                 let agent = text(p, 0);
-                let event_type = text(p, 1);
-                let session_id = opt_text(p, 2);
-                let source_type = text(p, 3);
-                let source_metadata = json_bytes(p, 4);
-                let dedup_key = text(p, 5);
-                let payload = json_bytes(p, 6);
-                let priority = int(p, 7) as i32;
-                let max_attempts = int(p, 8);
-                let available_at = micros(p, 9);
-                let created_at = micros(p, 10);
-                let extra_metadata = json_bytes(p, 11);
-                // C2/L1：无 ON CONFLICT（无唯一键）；判重由 store 先 SELECT_BY_KEY 完成。
-                // event_id 由 IDENTITY 默认值分配（全局自增、同 Agent 内单调）。
+                let event_id = text(p, 1);
+                let event_type = text(p, 2);
+                let session_id = opt_text(p, 3);
+                let source_type = text(p, 4);
+                let source_metadata = json_bytes(p, 5);
+                let dedup_key = text(p, 6);
+                let payload = json_bytes(p, 7);
+                let priority = int(p, 8) as i32;
+                let max_attempts = int(p, 9);
+                let available_at = micros(p, 10);
+                let created_at = micros(p, 11);
+                let extra_metadata = json_bytes(p, 12);
+                // ON CONFLICT (agent_id, dedup_key) DO NOTHING：冲突返回零行，不消耗 identity。
+                if self
+                    .state
+                    .inbox
+                    .iter()
+                    .any(|row| row.agent_id == agent && row.dedup_key == dedup_key)
+                {
+                    return Ok((0, Vec::new()));
+                }
+                // id 由 IDENTITY 默认值分配（全局自增、同 Agent 内单调）。
                 self.state.inbox_identity += 1;
-                let event_id = self.state.inbox_identity;
+                let id = self.state.inbox_identity;
                 self.state.inbox.push(InboxRow {
                     agent_id: agent,
+                    id,
                     event_id,
                     dedup_key,
                     event_type,
@@ -494,7 +492,7 @@ impl FakeTx {
                     processed_at: None,
                     extra_metadata,
                 });
-                Ok((1, vec![Row(vec![Value::BigInt(event_id)])]))
+                Ok((1, vec![Row(vec![Value::BigInt(id)])]))
             }
             "inbox.select_event_by_key" => {
                 let (agent, dedup_key) = (text(p, 0), text(p, 1));
@@ -505,31 +503,12 @@ impl FakeTx {
                     .filter(|row| row.agent_id == agent && row.dedup_key == dedup_key)
                     .map(|row| {
                         Row(vec![
-                            Value::BigInt(row.event_id),
+                            Value::BigInt(row.id),
+                            Value::text(&row.event_id),
                             Value::json(row.extra_metadata.clone()),
                         ])
                     })
                     .collect();
-                Ok((0, rows))
-            }
-            "inbox.select_approval_decision" => {
-                let (agent, session, call_id) = (text(p, 0), text(p, 1), text(p, 2));
-                let mut matches: Vec<&InboxRow> = self
-                    .state
-                    .inbox
-                    .iter()
-                    .filter(|row| {
-                        row.agent_id == agent
-                            && row.event_type == "approval_reply"
-                            && row.session_id.as_deref() == Some(session.as_str())
-                            && payload_call_id(&row.payload).as_deref() == Some(call_id.as_str())
-                    })
-                    .collect();
-                matches.sort_by_key(|row| row.event_id);
-                let rows = matches
-                    .first()
-                    .map(|row| vec![Row(vec![Value::json(row.payload.clone())])])
-                    .unwrap_or_default();
                 Ok((0, rows))
             }
             "inbox.reclaim_expired" => {
@@ -538,7 +517,7 @@ impl FakeTx {
                 for row in self.state.inbox.iter_mut() {
                     if row.agent_id == agent
                         && row.status == "processing"
-                        && row.lease_expires_at.map_or(true, |expires| expires <= now)
+                        && row.lease_expires_at.is_none_or(|expires| expires <= now)
                     {
                         // 预算耗尽者直接终结，避免回到 pending 后永远领不到。
                         if row.attempts >= row.max_attempts {
@@ -563,7 +542,7 @@ impl FakeTx {
                 let active = self.state.inbox.iter().any(|row| {
                     row.agent_id == agent
                         && row.status == "processing"
-                        && row.lease_expires_at.map_or(true, |expires| expires > now)
+                        && row.lease_expires_at.is_none_or(|expires| expires > now)
                 });
                 let rows = if active {
                     vec![Row(vec![Value::BigInt(1)])]
@@ -585,14 +564,14 @@ impl FakeTx {
                             && row.attempts < row.max_attempts
                     })
                     .collect();
-                rows.sort_by_key(|row| (row.priority, row.available_at, row.event_id));
+                rows.sort_by_key(|row| (row.priority, row.available_at, row.id));
                 rows.truncate(limit.max(0) as usize);
                 // I5 最小候选列：event_id, event_type, session_id, source_metadata。
                 let rows = rows
                     .into_iter()
                     .map(|row| {
                         Row(vec![
-                            Value::BigInt(row.event_id),
+                            Value::BigInt(row.id),
                             Value::text(&row.event_type),
                             opt_text_value(&row.session_id),
                             Value::json(row.source_metadata.clone()),
@@ -607,14 +586,15 @@ impl FakeTx {
                     .state
                     .inbox
                     .iter()
-                    .filter(|row| row.agent_id == agent && event_ids.contains(&row.event_id))
+                    .filter(|row| row.agent_id == agent && event_ids.contains(&row.id))
                     .collect();
-                rows.sort_by_key(|row| (row.priority, row.available_at, row.event_id));
+                rows.sort_by_key(|row| (row.priority, row.available_at, row.id));
                 let rows = rows
                     .into_iter()
                     .map(|row| {
                         Row(vec![
-                            Value::BigInt(row.event_id),
+                            Value::BigInt(row.id),
+                            Value::text(&row.event_id),
                             Value::text(&row.event_type),
                             opt_text_value(&row.session_id),
                             Value::text(&row.source_type),
@@ -638,7 +618,7 @@ impl FakeTx {
                     .iter()
                     .filter(|row| {
                         row.agent_id == agent
-                            && event_ids.contains(&row.event_id)
+                            && event_ids.contains(&row.id)
                             && row.status == "pending"
                             && row.attempts < row.max_attempts
                     })
@@ -737,7 +717,7 @@ impl FakeTx {
                     .state
                     .inbox
                     .iter()
-                    .filter(|row| row.agent_id == agent && row.event_id == event_id)
+                    .filter(|row| row.agent_id == agent && row.id == event_id)
                     .map(|row| {
                         Row(vec![
                             Value::text(&row.status),
@@ -755,10 +735,10 @@ impl FakeTx {
                     .state
                     .inbox
                     .iter()
-                    .filter(|row| row.agent_id == agent && event_ids.contains(&row.event_id))
+                    .filter(|row| row.agent_id == agent && event_ids.contains(&row.id))
                     .map(|row| {
                         Row(vec![
-                            Value::BigInt(row.event_id),
+                            Value::BigInt(row.id),
                             Value::text(&row.status),
                             opt_text_value(&row.lease_token),
                         ])
@@ -766,7 +746,7 @@ impl FakeTx {
                     .collect();
                 Ok((0, rows))
             }
-            "inbox.select_event_ids_by_lease" => {
+            "inbox.select_ids_by_lease" => {
                 let (agent, token) = (text(p, 0), text(p, 1));
                 // 只取当前令牌持有的 processing 事件，按 event_id 排序。
                 let mut rows: Vec<&InboxRow> = self
@@ -779,10 +759,10 @@ impl FakeTx {
                             && row.lease_token.as_deref() == Some(token.as_str())
                     })
                     .collect();
-                rows.sort_by_key(|row| row.event_id);
+                rows.sort_by_key(|row| row.id);
                 let rows = rows
                     .into_iter()
-                    .map(|row| Row(vec![Value::BigInt(row.event_id)]))
+                    .map(|row| Row(vec![Value::BigInt(row.id)]))
                     .collect();
                 Ok((0, rows))
             }
@@ -802,14 +782,14 @@ impl FakeTx {
                                 .unwrap_or(true)
                     })
                     .collect();
-                rows.sort_by_key(|row| row.event_id);
+                rows.sort_by_key(|row| row.id);
                 rows.truncate(limit.max(0) as usize);
                 let rows = rows
                     .into_iter()
                     .map(|row| {
                         Row(vec![
-                            Value::BigInt(row.event_id),
-                            Value::text(extra_source_event_id(&row.extra_metadata)),
+                            Value::BigInt(row.id),
+                            Value::text(&row.event_id),
                             Value::text(&row.event_type),
                             opt_text_value(&row.session_id),
                             Value::text(&row.status),
@@ -830,7 +810,7 @@ impl FakeTx {
                 self.state.outbox.push(OutboxRow {
                     outbox_id,
                     agent_id: agent,
-                    event_id: None,
+                    inbox_id: None,
                     session_id: text(p, 1),
                     target_channel: text(p, 2),
                     target_ref: opt_text(p, 3),

@@ -1,0 +1,21 @@
+{
+  "name": "agentarts-adapter",
+  "version": "1.0.0",
+  "description": "[![License](https://badgen.net/static/License/Apache-2.0/blue)](LICENSE)",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/huangck0708/agentarts-adapter-js.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/huangck0708/agentarts-adapter-js/issues"
+  },
+  "homepage": "https://github.com/huangck0708/agentarts-adapter-js#readme"
+}

@@ -19,7 +19,7 @@
 | 负责模块 | 实施依据 | 交付给其他模块的结果 |
 | --- | --- | --- |
 | API Handler / Agent Gateway | [事件与 HTTP](contracts/event.md)、[投递信息](contracts/delivery-context.md) | 可信身份、标准事件、幂等受理回执 |
-| Inbox / Outbox / LakeBase | [队列与事务](contracts/inbox-outbox.md) | 原子去重、审批唯一性、分目标领取、可恢复租约 |
+| Inbox / Outbox / LakeBase | [队列与事务](contracts/inbox-outbox.md) | 来源幂等去重、消费方审批唯一、分目标领取、可恢复租约 |
 | Worker / Adapter / Sender | [执行与写入](contracts/worker-integration.md) | 会话选择、结算、主动通知和审批上下文 |
 | Timer / 定时插件 | [注册与触发](contracts/timer-integration.md) | 原始目标、稳定触发 ID、重投与推进规则 |
 | Dispatcher / Correlation / Ledger | [Colink 与恢复](contracts/colink-integration.md) | 平台回执、回复锚点、投递记录和故障处置 |

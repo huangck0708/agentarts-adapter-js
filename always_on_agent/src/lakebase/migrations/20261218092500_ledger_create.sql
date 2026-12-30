@@ -1,20 +1,14 @@
 -- 20261218092500_ledger_create.sql
 -- Ledger：outbox.ledger（外部副作用 / 投递的幂等账本）。
--- 基线＝架构师 lakebase_inbox_outbox.sql（2026-12-23），严格按其 CREATE TABLE。
--- ledger 为 outbox 投递账本，归 outbox schema（用户 2026-12-23 确认），
--- 与 outbox.outbox_messages 同 schema，recovery 关联不跨 schema。
--- 每租户一库：租户即库边界，故无 tenant_id 列。
+-- 每租户一库：租户即库边界，故无 tenant_id 列；查询一律按 agent_id 等值过滤。
 --
--- 实现说明（2026-12-23 重构）：
+-- 实现说明：
 --   * Outbox 不去重（C2），幂等锚点落在本表：UNIQUE(agent_id, effect_type, stable_id)
---     保留（架构师 CREATE TABLE 内含此约束）；外部调用前条件写去重，租约围栏防并发重复调用。
---   * stable_id 为业务稳定 ID（如 send:{call_id} 或 outbox_id 字符串），与 effect_type 组成幂等键。
---   * outbox_id 改为 bigint（与 outbox.outbox_messages.outbox_id 的 BIGINT identity 一致）；
---     架构师原稿此列为 uuid，与其 outbox_messages.outbox_id bigint 自相矛盾，已反馈架构师，
---     本迁移按 bigint 落地以保证逻辑关联类型一致（无外键）。
---   * 「发送后结果未知」由 status='maybe_sent' 承载（outbox 无 unknown 状态）；
---     结果未知 -> maybe_sent，再核对为 sent / failed；outbox 回执核对引用本表。
---   * 无任何 CREATE INDEX（架构师 0 索引）；lease_expires_at 列保留以满足 sending_lease_ck。
+--     由数据库保证；外部调用前条件写去重，租约围栏防并发重复调用。
+--   * stable_id 为业务稳定 ID（如 send:{call_id} 或 outbox_id 字符串）。
+--   * outbox_id 为 bigint，逻辑关联 outbox.outbox_messages.outbox_id（无外键）。
+--   * 「发送后结果未知」由 status='maybe_sent' 承载，再核对为 sent / failed。
+--   * 无额外 CREATE INDEX；lease_expires_at 列保留以满足 sending_lease_ck。
 -- 语句幂等（IF NOT EXISTS / COMMENT 可重放），经 Data API 按单语句拆分执行。
 
 CREATE SCHEMA IF NOT EXISTS outbox;
